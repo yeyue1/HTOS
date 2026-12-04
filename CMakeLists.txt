@@ -179,6 +179,9 @@ option(HTOS_USE_TIMERS "Compile software timer service (configUSE_TIMERS=1)" OFF
 option(HTOS_USE_EVENT_GROUPS "Compile 24-bit event groups (configUSE_EVENT_GROUPS=1)" OFF)
 option(HTOS_USE_BLOCK_POOL "Compile deterministic fixed-size block pool (configUSE_BLOCK_POOL=1)" OFF)
 option(HTOS_ASYNC_CONSOLE "Use interrupt-driven ring-buffered UART console TX (BOARD_CONSOLE_ASYNC_TX=1)" OFF)
+option(HTOS_USE_COREDUMP "Compile mCoreDump ELF fault-dump module (MCD_OS_HTOS=1)" OFF)
+option(HTOS_USE_SHELL "Compile LetterShell interactive CLI over USART3 (HTOS_USE_SHELL=1)" OFF)
+option(HTOS_USE_TICKLESS_IDLE "Enable Cortex-M3 SysTick Tickless Idle (configUSE_TICKLESS_IDLE=1)" OFF)
 
 # --- Compile definitions -----------------------------------------------------
 target_compile_definitions(htOS PRIVATE
@@ -208,6 +211,102 @@ endif()
 
 if(HTOS_ASYNC_CONSOLE)
   target_compile_definitions(htOS PRIVATE BOARD_CONSOLE_ASYNC_TX=1)
+endif()
+
+if(HTOS_USE_TICKLESS_IDLE)
+  target_compile_definitions(htOS PRIVATE configUSE_TICKLESS_IDLE=1)
+endif()
+
+if(HTOS_USE_COREDUMP)
+  add_library(htos_coredump_vendor OBJECT
+    "${HTOS_ROOT}/Trace/coredump/src/coredump.c"
+    "${HTOS_ROOT}/Trace/coredump/src/faultdump.c"
+    "${HTOS_ROOT}/Trace/coredump/src/mcd_arm.c"
+    "${HTOS_ROOT}/Trace/coredump/arch/armv7m.c")
+  set_target_properties(htos_coredump_vendor PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  target_include_directories(htos_coredump_vendor PRIVATE
+    "${HTOS_ROOT}/include"
+    "${HTOS_ROOT}/portable/Cortex-M"
+    "${HTOS_CMSIS_CORE_INC}"
+    "${HTOS_CMSIS_DEVICE_INC}"
+    "${HTOS_ROOT}/Trace/coredump/inc"
+    "${HTOS_ROOT}/Trace/coredump/arch"
+    "${HTOS_ROOT}/Trace/coredump/src"
+    "${HTOS_ROOT}/Trace/coredump/osal")
+  target_compile_definitions(htos_coredump_vendor PRIVATE
+    STM32F103xB
+    MCD_OS_HTOS=1
+    configTOTAL_HEAP_SIZE=${HTOS_HEAP_BYTES})
+  target_compile_options(htos_coredump_vendor PRIVATE
+    -mcpu=cortex-m3
+    -mthumb
+    -ffunction-sections
+    -fdata-sections
+    -Wall
+    -Wextra
+    -Wno-unused-parameter)
+
+  target_sources(htOS PRIVATE
+    $<TARGET_OBJECTS:htos_coredump_vendor>
+    "${HTOS_ROOT}/Trace/coredump/osal/htosAdaptation.c")
+  target_include_directories(htOS PRIVATE
+    "${HTOS_ROOT}/Trace/coredump/inc"
+    "${HTOS_ROOT}/Trace/coredump/arch"
+    "${HTOS_ROOT}/Trace/coredump/src"
+    "${HTOS_ROOT}/Trace/coredump/osal")
+  target_compile_definitions(htOS PRIVATE
+    MCD_OS_HTOS=1
+    HTOS_USE_COREDUMP=1)
+endif()
+
+if(HTOS_USE_SHELL)
+  add_library(htos_shell_vendor OBJECT
+    "${HTOS_ROOT}/lettershell/src/shell.c"
+    "${HTOS_ROOT}/lettershell/src/shell_ext.c"
+    "${HTOS_ROOT}/lettershell/src/shell_cmd_list.c")
+  set_target_properties(htos_shell_vendor PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  target_include_directories(htos_shell_vendor PRIVATE
+    "${HTOS_ROOT}/include"
+    "${HTOS_ROOT}/portable/Cortex-M"
+    "${HTOS_CMSIS_CORE_INC}"
+    "${HTOS_CMSIS_DEVICE_INC}"
+    "${HTOS_ROOT}/lettershell/src")
+  target_compile_definitions(htos_shell_vendor PRIVATE
+    STM32F103xB
+    HTOS_USE_SHELL=1
+    configTOTAL_HEAP_SIZE=${HTOS_HEAP_BYTES})
+  if(HTOS_USE_COREDUMP)
+    target_include_directories(htos_shell_vendor PRIVATE
+      "${HTOS_ROOT}/Trace/coredump/inc"
+      "${HTOS_ROOT}/Trace/coredump/arch"
+      "${HTOS_ROOT}/Trace/coredump/src"
+      "${HTOS_ROOT}/Trace/coredump/osal")
+    target_compile_definitions(htos_shell_vendor PRIVATE MCD_OS_HTOS=1)
+  endif()
+  target_compile_options(htos_shell_vendor PRIVATE
+    -mcpu=cortex-m3
+    -mthumb
+    -ffunction-sections
+    -fdata-sections
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-sign-compare
+    -Wno-cast-function-type)
+
+  target_sources(htOS PRIVATE
+    $<TARGET_OBJECTS:htos_shell_vendor>
+    "${HTOS_ROOT}/lettershell/src/shell_port.c")
+  target_include_directories(htOS PRIVATE "${HTOS_ROOT}/lettershell/src")
+  target_compile_definitions(htOS PRIVATE
+    HTOS_USE_SHELL=1
+    BOARD_CONSOLE_RX_ENABLE=1)
 endif()
 
 # --- Compile flags -----------------------------------------------------------

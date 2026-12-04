@@ -53,6 +53,19 @@ extern "C" {
 #endif
 
 /**
+ * @brief 1 = 启用 USART3 RXNE 中断接收环形缓冲（供 LetterShell 交互）；
+ *        0 = 关闭接收中断（零额外 RAM）。
+ */
+#ifndef BOARD_CONSOLE_RX_ENABLE
+#define BOARD_CONSOLE_RX_ENABLE 0
+#endif
+
+/** @brief 控制台接收环形缓冲区容量（必须为 2 的幂 >= 16）。 */
+#ifndef BOARD_CONSOLE_RX_BUF_SIZE
+#define BOARD_CONSOLE_RX_BUF_SIZE 64U
+#endif
+
+/**
  * @brief 建立 72 MHz 时钟树（HSE 8 MHz -> PLL x9）和 1 kHz SysTick 时基。
  *
  * SysTick 是唯一的 RTOS tick 来源，所以 tick 频率也在这里一并配好。
@@ -120,8 +133,24 @@ void board_console_write(const char *text, uint32_t length);
  */
 void board_console_write_panic(const char *text, uint32_t length);
 
-#if (BOARD_CONSOLE_ASYNC_TX == 1)
-/** @brief USART3 中断驱动发送服务函数，由 stm32f1xx_it.c 的 USART3_IRQHandler 调用。 */
+#if (BOARD_CONSOLE_RX_ENABLE == 1)
+/**
+ * @brief 从控制台接收环形缓冲区非阻塞读取最多 max_len 字节。
+ *
+ * @param[out] buf 输出缓冲区。
+ * @param[in]  max_len 最大读取字节数。
+ * @return 实际读到的字节数。
+ */
+uint32_t board_console_read(char *buf, uint32_t max_len);
+
+/**
+ * @brief 串口收到字节时的 ISR 通知弱钩子，应用/Shell 层可覆盖以唤醒处理任务。
+ */
+void board_console_rx_isr_hook(void);
+#endif
+
+#if (BOARD_CONSOLE_ASYNC_TX == 1) || (BOARD_CONSOLE_RX_ENABLE == 1)
+/** @brief USART3 中断服务函数，由 stm32f1xx_it.c 的 USART3_IRQHandler 调用。 */
 void board_console_irq_handler(void);
 #endif
 
@@ -138,6 +167,9 @@ void board_led_init(void);
 
 /** @brief 翻转 LED（HAL_GPIO_TogglePin 只写 BSRR，是原子操作，可在中断里用）。 */
 void board_led_toggle(void);
+
+/** @brief 显式设置 LED 亮灭（非 0 点亮，0 熄灭）。 */
+void board_led_set(uint8_t on);
 
 #ifdef __cplusplus
 }

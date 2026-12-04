@@ -14,48 +14,67 @@
 
 #define FPU_CPACR 0xE000ED88
 
+static uint8_t s_regset_prefilled = 0U;
+static uint32_t s_callee_regs[8];
+static uint8_t s_has_callee_regs = 0U;
 
-/* 新增：检查寄存器是否已经被填充（异常场景） */
+void armv7m_hard_fault_set_callee_regs(const uint32_t regs[8])
+{
+    if (regs == NULL) {
+        s_has_callee_regs = 0U;
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        s_callee_regs[i] = regs[i];
+    }
+    s_has_callee_regs = 1U;
+}
+
+/* 检查寄存器是否已经被填充（异常场景） */
 int mcd_check_regset_filled(void)
 {
+    if (s_regset_prefilled != 0U) {
+        return 1;
+    }
+
     core_regset_type *core_regs = get_cur_core_regset_address();
-    
+
     /* 检查关键寄存器是否已填充（非零且在合理范围） */
-    if (core_regs->pc >= 0x08000000 && core_regs->pc <= 0x08080000 &&  /* PC 在 Flash 范围 */
-        core_regs->sp >= 0x20000000 && core_regs->sp <= 0x20020000)    /* SP 在 RAM 范围 */
+    if (core_regs->pc >= 0x08000000U && core_regs->pc <= 0x08080000U &&  /* PC 在 Flash 范围 */
+        core_regs->sp >= 0x20000000U && core_regs->sp <= 0x20020000U)    /* SP 在 RAM 范围 */
     {
         return 1;  /* 已填充 */
     }
     return 0;  /* 未填充 */
 }
 
-/* 新增：标记寄存器已填充的函数（供异常处理调用） */
+/* 标记寄存器已填充的函数（供异常处理调用） */
 void mcd_mark_regset_filled_by_exception(void)
 {
-    /* 在异常处理中调用此函数标记寄存器已填充 */
-    /* 这样 mcd_check_regset_filled 就能检测到 */
+    s_regset_prefilled = 1U;
 }
 
-/* 新增：C 版本的智能 multi_dump */
+/* C 版本的智能 multi_dump */
 void mcd_multi_dump_smart(void)
 {
     struct thread_info_ops ops;
-    
+
     /* 检查是否已有预填充的寄存器（异常场景） */
     if (!mcd_check_regset_filled())
     {
-        printf("DEBUG: No pre-filled registers detected, will use assembly collection\n");
-        /* 让汇编代码采集当前寄存器 */
-        return;  /* 回到汇编版本处理 */
+        mcd_print("DEBUG: No pre-filled registers detected, will use assembly collection\n");
+        return;
     }
     else
     {
-        printf("DEBUG: Using pre-filled registers from exception handler\n");
+        mcd_print("DEBUG: Using pre-filled registers from exception handler\n");
     }
-    
+
     /* 生成 CoreDump */
     mcd_rtos_thread_ops(&ops);
     mcd_gen_coredump(&ops);
+    s_regset_prefilled = 0U;
+    s_has_callee_regs = 0U;
 }
 
 
@@ -296,9 +315,9 @@ cleanup
 
 #endif /* FPU check */
 
-#elif defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050) || defined(__GNUC__)
+#elif (defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050)) || defined(__GNUC__) || defined(__clang__)
 
-
+#if defined(__arm__) || (defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050))
 #define mcd_get_regset(regset)                                              \
     __asm volatile("  mov r0, %0                \n"                         \
                    "  str r0, [r0 , #0]         \n"                         \
@@ -312,43 +331,69 @@ cleanup
                    "  str  r1, [r0, #8]         \n"                         \
                    "  mrs r1, xpsr              \n"                         \
                    "  str  r1, [r0, #12]        \n" ::"r"(regset)           \
-                   : "memory", "cc");
+                   : "r0", "r1", "memory", "cc")
 
 #define mcd_get_fpregset(regset)                                            \
     __asm volatile(" mov r0, %0                 \n"                         \
                    " vstmia r0!, {d0 - d15}     \n"                         \
                    " vmrs r1, fpscr             \n"                         \
                    " str  r1, [r0, #0]          \n" ::"r"(regset)           \
-                   : "memory", "cc");
+                   : "r0", "r1", "memory", "cc")
+#else
+static inline void mcd_get_regset(void *regset)
+{
+    if (regset != NULL) {
+        mcd_memset(regset, 0, sizeof(core_regset_type));
+    }
+}
+#if MCD_FPU_SUPPORT
+static inline void mcd_get_fpregset(void *regset)
+{
+    if (regset != NULL) {
+        mcd_memset(regset, 0, sizeof(fp_regset_type));
+    }
+}
+#endif
+#endif
 
 void mcd_mini_dump(void)
 {
     struct thread_info_ops ops;
 
-    mcd_get_regset((uint32_t *)get_cur_core_regset_address());
+    if (s_regset_prefilled == 0U) {
+        mcd_get_regset((uint32_t *)get_cur_core_regset_address());
 
 #if MCD_FPU_SUPPORT
-    if (is_vfp_addressable())
-        mcd_get_fpregset((uint32_t *)get_cur_fp_regset_address());
+        if (is_vfp_addressable())
+            mcd_get_fpregset((uint32_t *)get_cur_fp_regset_address());
 #endif
+    }
 
     mcd_mini_dump_ops(&ops);
     mcd_gen_coredump(&ops);
+
+    s_regset_prefilled = 0U;
+    s_has_callee_regs = 0U;
 }
 
 void mcd_multi_dump(void)
 {
     struct thread_info_ops ops;
 
-    mcd_get_regset((uint32_t *)get_cur_core_regset_address());
+    if (s_regset_prefilled == 0U) {
+        mcd_get_regset((uint32_t *)get_cur_core_regset_address());
 
 #if MCD_FPU_SUPPORT
-    if (is_vfp_addressable())
-        mcd_get_fpregset((uint32_t *)get_cur_fp_regset_address());
+        if (is_vfp_addressable())
+            mcd_get_fpregset((uint32_t *)get_cur_fp_regset_address());
 #endif
+    }
 
     mcd_rtos_thread_ops(&ops);
     mcd_gen_coredump(&ops);
+
+    s_regset_prefilled = 0U;
+    s_has_callee_regs = 0U;
 }
 
 #endif
@@ -501,19 +546,18 @@ void collect_registers_armv7m(uint32_t *stack_top,
  */
 int armv7m_hard_fault_exception_hook(void *context)
 {
-    struct exception_stack_frame *exception_stack = (struct exception_stack_frame *)context;
     uint32_t *exc_frame = (uint32_t *)context;
-    
+
     /* 直接填充 core_regset，使用异常发生时的真实寄存器值 */
     core_regset_type *core_regs = get_cur_core_regset_address();
     fp_regset_type *fp_regs = get_cur_fp_regset_address();
-    
+
     /* 清零寄存器结构 */
     mcd_memset(core_regs, 0, sizeof(core_regset_type));
     if (fp_regs) {
         mcd_memset(fp_regs, 0, sizeof(fp_regset_type));
     }
-    
+
     /* 使用异常帧中的寄存器值（这是故障发生时的真实状态）*/
     if (exc_frame)
     {
@@ -525,35 +569,30 @@ int armv7m_hard_fault_exception_hook(void *context)
         core_regs->lr   = exc_frame[5];   /* HardFault 时保存的 lr */
         core_regs->pc   = exc_frame[6];   /* HardFault 时保存的 pc - 故障地址！ */
         core_regs->xpsr = exc_frame[7];   /* HardFault 时保存的 xpsr */
-        core_regs->sp   = (uint32_t)exc_frame + 32; /* 异常发生时的 SP */
-        
-        printf("DEBUG: Exception handler filled registers:\n");
-        printf("  PC=0x%08X (fault address)\n", core_regs->pc);
-        printf("  LR=0x%08X (return address)\n", core_regs->lr);
-        printf("  SP=0x%08X (stack pointer)\n", core_regs->sp);
-        
-        /* 尝试从栈中恢复 r4-r11（如果可用）*/
-        uint32_t *stack_ptr = (uint32_t *)exc_frame;
-        stack_ptr -= 8; /* 指向可能的 r4-r11 位置 */
-        
-        /* 验证栈地址有效性 */
-        if ((uint32_t)stack_ptr >= 0x20000000 && (uint32_t)stack_ptr < 0x20020000)
-        {
-            core_regs->r4  = stack_ptr[0];
-            core_regs->r5  = stack_ptr[1];
-            core_regs->r6  = stack_ptr[2];
-            core_regs->r7  = stack_ptr[3];
-            core_regs->r8  = stack_ptr[4];
-            core_regs->r9  = stack_ptr[5];
-            core_regs->r10 = stack_ptr[6];
-            core_regs->r11 = stack_ptr[7];
-            printf("  r4-r11 recovered from stack\n");
+        core_regs->sp   = (uint32_t)(uintptr_t)(exc_frame + 8); /* 异常发生时的 SP */
+
+        if (s_has_callee_regs != 0U) {
+            core_regs->r4  = s_callee_regs[0];
+            core_regs->r5  = s_callee_regs[1];
+            core_regs->r6  = s_callee_regs[2];
+            core_regs->r7  = s_callee_regs[3];
+            core_regs->r8  = s_callee_regs[4];
+            core_regs->r9  = s_callee_regs[5];
+            core_regs->r10 = s_callee_regs[6];
+            core_regs->r11 = s_callee_regs[7];
         }
+
+        s_regset_prefilled = 1U;
+
+        mcd_print("DEBUG: Exception handler filled registers:\n");
+        mcd_print("  PC=0x%08X (fault address)\n", (unsigned int)core_regs->pc);
+        mcd_print("  LR=0x%08X (return address)\n", (unsigned int)core_regs->lr);
+        mcd_print("  SP=0x%08X (stack pointer)\n", (unsigned int)core_regs->sp);
     }
 
-    printf("Generating CoreDump with fault-time context...\n");
+    mcd_print("Generating CoreDump with fault-time context...\n");
 
-    /* 生成 CoreDump - 现在会使用智能检测 */
+    /* 生成 CoreDump - 保留上面预填的故障寄存器 */
     mcd_faultdump(MCD_OUTPUT_SERIAL);
 
     return 0;

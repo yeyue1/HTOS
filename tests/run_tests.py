@@ -128,6 +128,104 @@ TEST_SPECS = {
             "-DconfigUSE_BLOCK_POOL=1",
         ],
     },
+    "test_coredump.out": {
+        "sources": [
+            "test_coredump.c",
+            "unity.c",
+            "../Trace/coredump/osal/htosAdaptation.c",
+            "../Trace/coredump/src/coredump.c",
+            "../Trace/coredump/src/faultdump.c",
+            "../Trace/coredump/src/mcd_arm.c",
+            "../Trace/coredump/arch/armv7m.c",
+            "../kernel/htos.c",
+            "../kernel/htscheduler.c",
+            "../kernel/httask.c",
+            "../kernel/htlist.c",
+            "../kernel/htutils.c",
+            "../kernel/htschedpolicy.c",
+            "../kernel/htqueue.c",
+            "../kernel/htsemaphore.c",
+            "../kernel/htmem.c",
+            "stubs/host_cmsis.c",
+        ],
+        "extra_flags": [
+            "-DHTOS_HOST_TEST",
+            "-DMCD_OS_HTOS=1",
+            "-DMCD_FORCE_ARM32=1",
+            "-DMCD_SKIP_ADDR_RANGE_CHECK=1",
+            "-DPKG_MCOREDUMP_MEMORY_SIZE=4096",
+            "-ITrace/coredump/inc",
+            "-I../Trace/coredump/inc",
+            "-I../Trace/coredump/arch",
+            "-I../Trace/coredump/src",
+            "-I../Trace/coredump/osal",
+            "-Wno-unused-parameter",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+        ],
+    },
+    "test_shell.out": {
+        "sources": [
+            "test_shell.c",
+            "unity.c",
+            "../lettershell/src/shell_port.c",
+            "../lettershell/src/shell.c",
+            "../lettershell/src/shell_ext.c",
+            "../lettershell/src/shell_cmd_list.c",
+            "../kernel/htos.c",
+            "../kernel/htscheduler.c",
+            "../kernel/httask.c",
+            "../kernel/htlist.c",
+            "../kernel/htutils.c",
+            "../kernel/htschedpolicy.c",
+            "../kernel/htschedfair.c",
+            "../kernel/htschededf.c",
+            "../kernel/htqueue.c",
+            "../kernel/htsemaphore.c",
+            "../kernel/htmem.c",
+            "../kernel/htlatency.c",
+            "stubs/host_cmsis.c",
+        ],
+        "extra_flags": [
+            "-DHTOS_HOST_TEST",
+            "-DHTOS_USE_SHELL=1",
+            "-DconfigUSE_STATS_FORMATTING_FUNCTIONS=1",
+            "-DconfigUSE_LATENCY_STATS=1",
+            "-DconfigUSE_SCHED_POLICY_FAIR_SHARE=1",
+            "-DconfigUSE_SCHED_POLICY_EDF=1",
+            "-DconfigUSE_TICKLESS_IDLE=1",
+            "-I../lettershell/src",
+            "-Wno-pedantic",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-strict-prototypes",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+        ],
+    },
+    "test_tickless.out": {
+        "sources": [
+            "test_tickless.c",
+            "unity.c",
+            "../kernel/htos.c",
+            "../kernel/htscheduler.c",
+            "../kernel/httask.c",
+            "../kernel/htlist.c",
+            "../kernel/htutils.c",
+            "../kernel/htschedpolicy.c",
+            "../kernel/htqueue.c",
+            "../kernel/htsemaphore.c",
+            "../kernel/htmem.c",
+            "stubs/host_cmsis.c",
+        ],
+        "extra_flags": [
+            "-DHTOS_HOST_TEST",
+            "-DconfigUSE_TICKLESS_IDLE=1",
+            "-DconfigGENERATE_RUN_TIME_STATS=1",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+        ],
+    },
 }
 
 
@@ -145,12 +243,16 @@ def build_tests(compiler: str) -> int:
     default_flags = "-Wall -Wextra -Wpedantic -Werror -std=c11"
     flags = shlex.split(os.environ.get("CFLAGS", default_flags), posix=os.name != "nt")
     linker_flags = shlex.split(os.environ.get("LDFLAGS", ""), posix=os.name != "nt")
+    is_clang = "clang" in Path(compiler).name.lower()
 
     for target, spec in TEST_SPECS.items():
+        extra_flags = list(spec.get("extra_flags", []))
+        if target == "test_shell.out":
+            extra_flags.append("-Wno-cast-function-type-mismatch" if is_clang else "-Wno-cast-function-type")
         command = [
             compiler,
             *flags,
-            *spec.get("extra_flags", []),
+            *extra_flags,
             "-I.",
             "-I../include",
             "-I../portable/Host",

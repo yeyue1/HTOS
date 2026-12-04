@@ -8,59 +8,238 @@
  * 2025-08-29     yeyue        HTOS OS abstraction layer for mCoreDump
  */
 
-#include "../arch/mcd_arch_interface.h"
+#include "htosAdaptation.h"
+#ifndef PKG_USING_MCOREDUMP_ARCH_ARMV7M
+#define PKG_USING_MCOREDUMP_ARCH_ARMV7M 1
+#endif
 #include "../inc/coredump.h"
-#include "httask.h"
+#include "../arch/mcd_arch_interface.h"
+#include "htconfig.h"
 #include "htkernel_internal.h"
+#include "htlist.h"
+#include "httask.h"
+#include "httrace.h"
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include "htlist.h"
 
-/* ARM CMSIS core functions - use inline assembly for Keil */
-// clang-format off
-#if defined(__CC_ARM)
-__asm static void __disable_irq_impl(void){
-  cpsid i
-  bx lr
-}
-// clang-format on
-#define __disable_irq() __disable_irq_impl()
-#elif defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050)
-#include "cmsis_compiler.h"
-#else
-/* For other compilers, use direct inline assembly */
-static inline void __disable_irq_impl(void)
-{
-	__asm volatile("cpsid i" : : : "memory");
-}
-#define __disable_irq() __disable_irq_impl()
+#if (configUSE_TRACE_FACILITY != 1)
+#error "mCoreDump HTOS adaptation requires configUSE_TRACE_FACILITY == 1"
 #endif
 
-void __aeabi_assert(const char *expr, const char *file, int line)
+#ifndef MCD_SRAM_START
+#define MCD_SRAM_START ((uintptr_t)0x20000000UL)
+#endif
+
+#ifndef MCD_SRAM_END
+#define MCD_SRAM_END ((uintptr_t)0x20005000UL)
+#endif
+
+#ifndef MCD_MAIN_MEM_DUMP_SIZE
+#define MCD_MAIN_MEM_DUMP_SIZE 512U
+#endif
+
+#if defined(__CC_ARM)
+__asm static void prv_disable_irq_keil(void){cpsid i bx lr}
+#define MCD_DISABLE_IRQ_RAW() prv_disable_irq_keil()
+#else
+#define MCD_DISABLE_IRQ_RAW() ((void)htPortEnterAtomicRaw())
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* 零 printf 轻量格式化输出                                                   */
+/* -------------------------------------------------------------------------- */
+
+MCD_WEAK void mcd_htos_write(const char *buf, size_t len)
 {
-
-	printf("ASSERT failed: %s, file: %s, line: %d\r\n", expr ? expr : "(null)", file ? file : "(null)", line);
-
-	/* 可调用已有断言钩子以生成 coredump */
-	__disable_irq();
-	mcd_faultdump(MCD_OUTPUT_SERIAL);
-
-	/* 停在这里，便于调试 */
-	for (;;)
-		;
+	(void)len;
+	if (buf != NULL) {
+		htTrace(buf);
+	}
 }
 
-/* Forward declarations */
-core_regset_type *get_cur_core_regset_address(void);
-fp_regset_type *get_cur_fp_regset_address(void);
-void mcd_gen_coredump(struct thread_info_ops *ops);
+typedef struct {
+	char buf[128];
+	size_t len;
+} mcd_fmt_buf_t;
 
-/*
- * HTOS OS abstraction layer implementation for MCoreDump
- */
+static void prv_fmt_flush(mcd_fmt_buf_t *fb)
+{
+	if (fb->len > 0U) {
+		fb->buf[fb->len] = '\0';
+		mcd_htos_write(fb->buf, fb->len);
+		fb->len = 0U;
+	}
+}
+
+static void prv_fmt_putc(mcd_fmt_buf_t *fb, char c)
+{
+	if (fb->len >= (sizeof(fb->buf) - 1U)) {
+		prv_fmt_flush(fb);
+	}
+	fb->buf[fb->len] = c;
+	fb->len++;
+}
+
+static void prv_fmt_puts(mcd_fmt_buf_t *fb, const char *s)
+{
+	const char *p = (s != NULL) ? s : "(null)";
+	while (*p != '\0') {
+		prv_fmt_putc(fb, *p);
+		p++;
+	}
+}
+
+static void prv_fmt_uint(mcd_fmt_buf_t *fb, uint32_t val, uint32_t base, uint8_t width, char pad, int uppercase)
+{
+	char digits[16];
+	size_t count = 0U;
+	const char *hex = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+
+	do {
+		digits[count] = hex[val % base];
+		count++;
+		val /= base;
+	} while (val != 0U && count < sizeof(digits));
+
+	while (count < (size_t)width) {
+		prv_fmt_putc(fb, pad);
+		width--;
+	}
+	while (count > 0U) {
+		count--;
+		prv_fmt_putc(fb, digits[count]);
+	}
+}
+
+static void prv_fmt_int(mcd_fmt_buf_t *fb, int32_t val, uint8_t width, char pad)
+{
+	if (val < 0) {
+		uint32_t mag = (uint32_t)(-(val + 1)) + 1U;
+		prv_fmt_putc(fb, '-');
+		if (width > 0U) {
+			width--;
+		}
+		prv_fmt_uint(fb, mag, 10U, width, pad, 0);
+	} else {
+		prv_fmt_uint(fb, (uint32_t)val, 10U, width, pad, 0);
+	}
+}
+
+void mcd_htos_printf(const char *fmt, ...)
+{
+	mcd_fmt_buf_t fb;
+	va_list ap;
+
+	if (fmt == NULL) {
+		return;
+	}
+
+	fb.len = 0U;
+	va_start(ap, fmt);
+	while (*fmt != '\0') {
+		if (*fmt != '%') {
+			prv_fmt_putc(&fb, *fmt);
+			fmt++;
+			continue;
+		}
+		fmt++;
+		if (*fmt == '\0') {
+			break;
+		}
+
+		char pad = ' ';
+		uint8_t width = 0U;
+		if (*fmt == '0') {
+			pad = '0';
+			fmt++;
+		}
+		while ((*fmt >= '0') && (*fmt <= '9')) {
+			width = (uint8_t)((width * 10U) + (uint8_t)(*fmt - '0'));
+			fmt++;
+		}
+		while ((*fmt == 'l') || (*fmt == 'z')) {
+			fmt++;
+		}
+
+		switch (*fmt) {
+			case '%':
+				prv_fmt_putc(&fb, '%');
+				break;
+			case 'c': {
+				int ch = va_arg(ap, int);
+				prv_fmt_putc(&fb, (char)ch);
+				break;
+			}
+			case 's': {
+				const char *s = va_arg(ap, const char *);
+				prv_fmt_puts(&fb, s);
+				break;
+			}
+			case 'd':
+			case 'i': {
+				int32_t v = (int32_t)va_arg(ap, int);
+				prv_fmt_int(&fb, v, width, pad);
+				break;
+			}
+			case 'u': {
+				uint32_t v = va_arg(ap, unsigned int);
+				prv_fmt_uint(&fb, v, 10U, width, pad, 0);
+				break;
+			}
+			case 'x': {
+				uint32_t v = va_arg(ap, unsigned int);
+				prv_fmt_uint(&fb, v, 16U, width, pad, 0);
+				break;
+			}
+			case 'X': {
+				uint32_t v = va_arg(ap, unsigned int);
+				prv_fmt_uint(&fb, v, 16U, width, pad, 1);
+				break;
+			}
+			default:
+				prv_fmt_putc(&fb, '%');
+				prv_fmt_putc(&fb, *fmt);
+				break;
+		}
+		fmt++;
+	}
+	va_end(ap);
+	prv_fmt_flush(&fb);
+}
+
+#if defined(__CC_ARM)
+void __aeabi_assert(const char *expr, const char *file, int line)
+{
+	mcd_htos_printf("ASSERT failed: %s, file: %s, line: %d\r\n", expr ? expr : "(null)", file ? file : "(null)", line);
+	MCD_DISABLE_IRQ_RAW();
+	mcd_faultdump(MCD_OUTPUT_SERIAL);
+	for (;;) {
+	}
+}
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* HTOS 线程与内存区域适配                                                    */
+/* -------------------------------------------------------------------------- */
+
+static int prv_addr_in_valid_sram(uintptr_t addr, size_t size)
+{
+#if defined(MCD_SKIP_ADDR_RANGE_CHECK) && (MCD_SKIP_ADDR_RANGE_CHECK == 1)
+	(void)size;
+	return (addr != 0U) ? 1 : 0;
+#else
+	if ((addr < MCD_SRAM_START) || (addr >= MCD_SRAM_END)) {
+		return 0;
+	}
+	if (size > (size_t)(MCD_SRAM_END - addr)) {
+		return 0;
+	}
+	return 1;
+#endif
+}
+
 typedef struct {
 	int32_t thr_cnts;
 	int32_t cur_idx;
@@ -71,12 +250,15 @@ extern htTCB_t *pxCurrentTCB;
 static int32_t htos_thr_cnts(struct thread_info_ops *ops)
 {
 	htos_ti_priv_t *priv = (htos_ti_priv_t *)ops->priv;
-	extern UBaseType_t uxCurrentNumberOfTasks;
-	// 获取任务数量
+	UBaseType_t list_len = htListGetLength(&pxAllocatedTasksList);
+
 	if (priv->thr_cnts == -1) {
-		priv->thr_cnts = uxCurrentNumberOfTasks;
-		if (priv->thr_cnts < 0) {
-			priv->thr_cnts = 2;
+		if (list_len > 0U) {
+			priv->thr_cnts = (int32_t)list_len;
+		} else if (uxCurrentNumberOfTasks > 0U) {
+			priv->thr_cnts = (int32_t)uxCurrentNumberOfTasks;
+		} else {
+			priv->thr_cnts = 1;
 		}
 	}
 
@@ -88,7 +270,22 @@ static int32_t htos_cur_idx(struct thread_info_ops *ops)
 	htos_ti_priv_t *priv = (htos_ti_priv_t *)ops->priv;
 
 	if (priv->cur_idx == -1) {
-		htos_thr_cnts(ops); /* Initialize if not done */
+		htos_thr_cnts(ops);
+		priv->cur_idx = 0;
+
+		if (pxCurrentTCB != NULL) {
+			htList_t *taskList = &pxAllocatedTasksList;
+			UBaseType_t n = htListGetLength(taskList);
+			htListItem_t *item = htListGetHead(taskList);
+
+			for (UBaseType_t i = 0U; i < n && item != NULL; ++i) {
+				if ((htTCB_t *)htListGetItemOwner(item) == pxCurrentTCB) {
+					priv->cur_idx = (int32_t)i;
+					break;
+				}
+				item = htListGetNext(item);
+			}
+		}
 	}
 
 	return priv->cur_idx;
@@ -97,34 +294,33 @@ static int32_t htos_cur_idx(struct thread_info_ops *ops)
 static void htos_thr_rset(
 		struct thread_info_ops *ops, int32_t idx, core_regset_type *core_regset, fp_regset_type *fp_regset)
 {
-	if (!core_regset)
+	if (!core_regset) {
 		return;
+	}
 	mcd_memset(core_regset, 0, sizeof(core_regset_type));
-	if (fp_regset)
+	if (fp_regset) {
 		mcd_memset(fp_regset, 0, sizeof(fp_regset_type));
+	}
 
-	/* 1) 如果架构层已经收集了寄存器（如HardFault时），优先直接使用它 */
+	/* 1) 若故障/异常层已为当前运行线程填充现场，优先直接使用 */
 	core_regset_type *arch = get_cur_core_regset_address();
-	if (idx == 0 && arch && (arch->pc != 0 || arch->xpsr != 0)) {
+	if ((idx == htos_cur_idx(ops)) && arch && (arch->pc != 0U || arch->xpsr != 0U)) {
 		*core_regset = *arch;
 		return;
 	}
 
-	/* 2) 遍历任务列表以找到指定idx的任务TCB */
-	htList_t *taskList = &pxAllocatedTasksList; // 返回指针，避免拷贝链表头
-	if (taskList == NULL)
-		return;
-	UBaseType_t n = htListGetLength(taskList); // 固定迭代次数，避免环形死循环
+	/* 2) 否则从已就绪/阻塞任务栈帧提取 R4-R11 + 硬件异常帧 R0-xPSR */
+	htList_t *taskList = &pxAllocatedTasksList;
+	UBaseType_t n = htListGetLength(taskList);
 	htListItem_t *item = htListGetHead(taskList);
-	for (UBaseType_t current_task_index = 0; current_task_index < n && item != NULL; ++current_task_index) {
+
+	for (UBaseType_t current_task_index = 0U; current_task_index < n && item != NULL; ++current_task_index) {
 		if ((int32_t)current_task_index == idx) {
 			htTCB_t *pxTCB = (htTCB_t *)htListGetItemOwner(item);
 			if (pxTCB != NULL) {
-				/* 找到匹配的任务TCB，开始提取寄存器 */
 				uint32_t *stk = (uint32_t *)(pxTCB->pxTopOfStack);
-				uint32_t addr = (uint32_t)stk;
-				if (stk == NULL || addr < 0x20000000UL || addr > 0x20020000UL) {
-					return; /* 堆栈指针无效，直接返回 */
+				if ((stk == NULL) || !prv_addr_in_valid_sram((uintptr_t)stk, 16U * sizeof(uint32_t))) {
+					return;
 				}
 				/* 软件保存的寄存器 R4-R11 */
 				core_regset->r4 = stk[0];
@@ -142,83 +338,83 @@ static void htos_thr_rset(
 				core_regset->r3 = stk[11];
 				core_regset->r12 = stk[12];
 				core_regset->lr = stk[13];
-				core_regset->pc = stk[14]; /* Thumb 位保留 */
+				core_regset->pc = stk[14];
 				core_regset->xpsr = stk[15];
-				core_regset->sp = (uint32_t)(stk + 16);
-				return; /* 成功找到并处理，退出函数 */
+				core_regset->sp = (uint32_t)(uintptr_t)(stk + 16);
+				return;
 			}
 		}
-		item = item->pxNext;
+		item = htListGetNext(item);
 	}
 }
 
 static int32_t htos_get_mem_cnts(struct thread_info_ops *ops)
 {
-	/* 获取内存区域数量 */
-
-	// 获取目前的任务数量
 	htos_ti_priv_t *priv = (htos_ti_priv_t *)ops->priv;
 	if (priv->thr_cnts == -1) {
 		htos_thr_cnts(ops);
 	}
-	int32_t cnts = 2; /* 默认2个内存区域 */
-	// 根据目前任务数量，决定是否增加任务栈区域
-	if (priv->thr_cnts > 0) {
-		cnts = priv->thr_cnts + 1; /* 主栈+每个任务一个栈区域  */
-	}
 
-	return cnts;
+	if (priv->thr_cnts > 0) {
+		return priv->thr_cnts + 1;
+	}
+	return 1;
 }
 
-static int32_t htos_get_memarea(struct thread_info_ops *ops, int32_t idx, uint32_t *addr, uint32_t *memlen)
+static int32_t htos_get_memarea(struct thread_info_ops *ops, int32_t idx, uintptr_t *addr, uint32_t *memlen)
 {
 	htos_ti_priv_t *priv = (htos_ti_priv_t *)ops->priv;
 
-	/* 确保已经初始化任务数量 */
 	if (priv->thr_cnts == -1) {
 		htos_thr_cnts(ops);
 	}
 
-	/* 主内存区域 (idx == 0) */
+	/* idx == 0：主 SRAM 头部区域（受 MCD_MAIN_MEM_DUMP_SIZE 限制；主机跳过时给最小占位） */
 	if (idx == 0) {
-		*addr = 0x20000000; /* SRAM 起始地址 */
-		*memlen = 2048; /* 主内存区域，稍大一些 */
+#if defined(MCD_SKIP_ADDR_RANGE_CHECK) && (MCD_SKIP_ADDR_RANGE_CHECK == 1)
+		static _Alignas(64) uint8_t s_host_main_dummy[64];
+		*addr = (uintptr_t)s_host_main_dummy;
+		*memlen = (uint32_t)sizeof(s_host_main_dummy);
+#else
+		uint32_t main_len = (uint32_t)MCD_MAIN_MEM_DUMP_SIZE;
+		uint32_t max_len = (uint32_t)(MCD_SRAM_END - MCD_SRAM_START);
+		if (main_len > max_len) {
+			main_len = max_len;
+		}
+		*addr = MCD_SRAM_START;
+		*memlen = main_len;
+#endif
 		return 0;
 	}
 
-	/* 任务堆栈区域 (idx >= 1) */
-	int32_t task_idx = idx - 1; /* 任务索引从0开始 */
+	/* idx >= 1：各任务真实栈空间 */
+	int32_t task_idx = idx - 1;
 	if (task_idx >= 0 && task_idx < priv->thr_cnts) {
-		/* 遍历任务列表找到对应的任务 */
-		htList_t taskList = pxAllocatedTasksList;
-		htListItem_t *item = htListGetHead(&taskList);
-		int32_t current_task_index = 0;
+		htList_t *taskList = &pxAllocatedTasksList;
+		UBaseType_t n = htListGetLength(taskList);
+		htListItem_t *item = htListGetHead(taskList);
 
-		while (item != NULL) {
-			if (current_task_index == task_idx) {
+		for (UBaseType_t current_task_index = 0U; current_task_index < n && item != NULL; ++current_task_index) {
+			if ((int32_t)current_task_index == task_idx) {
 				htTCB_t *pxTCB = (htTCB_t *)htListGetItemOwner(item);
-				if (pxTCB != NULL && pxTCB->pxStack != NULL) {
-					uint32_t stack_addr = (uint32_t)((uintptr_t)pxTCB->pxStack);
-					/* 验证堆栈地址在有效范围内 */
-					if (stack_addr >= 0x20000000 && stack_addr < 0x20020000) {
+				if (pxTCB != NULL && pxTCB->pxStack != NULL && pxTCB->uxStackDepth > 0U) {
+					uintptr_t stack_addr = (uintptr_t)pxTCB->pxStack;
+					uint32_t stack_bytes = (uint32_t)(pxTCB->uxStackDepth * sizeof(StackType_t));
+					if (prv_addr_in_valid_sram(stack_addr, (size_t)stack_bytes)) {
 						*addr = stack_addr;
-						*memlen = 2048; /* 每个任务堆栈区域 */
+						*memlen = stack_bytes;
 						return 0;
 					}
 				}
-				break; /* 找到对应任务但堆栈无效，跳出循环 */
+				break;
 			}
-			current_task_index++;
-			item = item->pxNext;
+			item = htListGetNext(item);
 		}
-
-		/* 如果找不到有效的任务堆栈，返回一个默认的堆栈区域 */
-		*addr = 0x20001000 + (task_idx * 2048); /* 为每个任务分配不同的默认区域 */
-		*memlen = 2048;
-		return 0;
 	}
 
-	return -1; /* 超出范围 */
+	*addr = 0U;
+	*memlen = 0U;
+	return -1;
 }
 
 void mcd_htos_thread_ops(struct thread_info_ops *ops)
@@ -236,22 +432,18 @@ void mcd_htos_thread_ops(struct thread_info_ops *ops)
 
 MCD_WEAK int htos_hard_fault_exception_hook(void *context)
 {
-	arch_hard_fault_exception_hook(context);
-	return -1;
+	return armv7m_hard_fault_exception_hook(context);
 }
 
 MCD_WEAK void htos_assert_hook(const char *file, int line, const char *expr)
 {
-	volatile uint8_t _continue = 1;
+	MCD_DISABLE_IRQ_RAW();
 
-	__disable_irq();
-
-	mcd_print("ASSERT failed at %s:%d: %s\n", file, line, expr);
-
+	mcd_htos_printf("ASSERT failed at %s:%d: %s\r\n", file ? file : "(null)", line, expr ? expr : "(null)");
 	mcd_faultdump(MCD_OUTPUT_SERIAL);
 
-	while (_continue == 1)
-		;
+	for (;;) {
+	}
 }
 
 static int mcd_coredump_init(void)
@@ -262,88 +454,47 @@ static int mcd_coredump_init(void)
 		return 0;
 	}
 
-	mcd_print("HTOS CoreDump initialized\n");
+	mcd_print("HTOS CoreDump initialized\r\n");
 	mcd_print_memoryinfo();
 
 	is_init = MCD_TRUE;
 	return 0;
 }
 
-/*
- * =============================================================================
- * 对外接口实现 - 简化版本，供 main 和任务调用
- * =============================================================================
- */
-
-/**
- * @brief 初始化 MCoreDump 系统
- *
- * @return int 0:成功, -1:失败
- */
 int mcd_htos_init(void)
 {
 	return mcd_coredump_init();
 }
 
-/**
- * @brief 生成 CoreDump 并通过串口输出
- *
- * 用法：在 main 或任务中调用
- *
- * @return int 0:成功, -1:失败
- */
 int mcd_dump_serial(void)
 {
-	printf("Starting CoreDump via Serial...\n");
+	mcd_print("Starting CoreDump via Serial...\r\n");
 	return mcd_faultdump(MCD_OUTPUT_SERIAL);
 }
 
-/**
- * @brief 生成 CoreDump 并保存到内存
- *
- * 用法：在异常处理或需要保存现场时调用
- *
- * @return int 0:成功, -1:失败
- */
 int mcd_dump_memory(void)
 {
-	printf("Starting CoreDump to Memory...\n");
+	mcd_print("Starting CoreDump to Memory...\r\n");
 	return mcd_faultdump(MCD_OUTPUT_MEMORY);
 }
 
-/**
- * @brief 触发一个断言错误进行测试
- *
- * 用法：mcd_test_assert();
- */
 void mcd_test_assert(void)
 {
 	int x = 42;
 	int y = 24;
-	mcd_assert(x == y); /* 这会触发断言失败 */
+	mcd_assert(x == y);
 }
 
-/**
- * @brief 触发一个内存访问错误进行测试
- *
- * 用法：mcd_test_fault();
- */
 void mcd_test_fault(void)
 {
-	volatile uint32_t *bad_ptr = (volatile uint32_t *)0xFFFFFFFF;
-	*bad_ptr = 0x12345678; /* 这会触发 HardFault */
+	volatile uint32_t *bad_ptr = (volatile uint32_t *)0xFFFFFFFFUL;
+	*bad_ptr = 0x12345678UL;
 }
 
-/**
- * @brief 执行 CoreDump 测试命令
- *
- * @param command 命令字符串："SERIAL", "MEMORY", "ASSERT", "FAULT"
- * @return int 0:成功, -1:失败
- */
 int mcd_test_htos(const char *command)
 {
 	if (command == NULL) {
-		printf("Usage: mcd_test_htos <SERIAL|MEMORY|ASSERT|FAULT>\n");
+		mcd_print("Usage: mcd_test_htos <SERIAL|MEMORY|ASSERT|FAULT>\r\n");
 		return -1;
 	}
 
@@ -353,23 +504,21 @@ int mcd_test_htos(const char *command)
 		return mcd_dump_memory();
 	} else if (strcmp(command, "ASSERT") == 0) {
 		mcd_test_assert();
-		return 0; /* 不会执行到这里 */
+		return 0;
 	} else if (strcmp(command, "FAULT") == 0) {
 		mcd_test_fault();
-		return 0; /* 不会执行到这里 */
+		return 0;
 	} else {
-		printf("Unknown command: %s\n", command);
+		mcd_print("Unknown command: %s\r\n", command);
 		return -1;
 	}
 }
 
-/* 兼容层：提供 coredump core 期望的导出接口 */
 void mcd_rtos_thread_ops(struct thread_info_ops *ops)
 {
 	mcd_htos_thread_ops(ops);
 }
 
-/* arch 硬fault hook 默认弱实现（可被平台实现覆盖） */
 MCD_WEAK int arch_hard_fault_exception_hook(void *context)
 {
 	(void)context;

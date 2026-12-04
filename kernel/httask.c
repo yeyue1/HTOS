@@ -40,6 +40,8 @@ static htList_t xTasksWaitingTermination;
 /* 所有任务链表：调试时可遍历全部在册任务。 */
 htList_t pxAllocatedTasksList;
 #endif
+/** @brief 内核空闲任务的唯一 TCB 指针，在 prvInitialiseTaskLists() 复位。 */
+static htTCB_t *s_pxIdleTaskTCB = NULL;
 
 /**
  * @brief 初始化全部任务链表：各优先级就绪链表、延时/溢出链表、挂起与终止链表。
@@ -78,6 +80,7 @@ void prvInitialiseTaskLists(void)
 	/* 初始化所有任务列表 */
 	htListInit(&pxAllocatedTasksList);
 #endif
+	s_pxIdleTaskTCB = NULL;
 }
 
 /**
@@ -300,12 +303,95 @@ static void prvDeleteTerminatedTasks(void)
 	}
 }
 
+#if (configUSE_TICKLESS_IDLE != 0)
+static uint32_t s_ulTicklessSleepCount = 0U;
+static uint32_t s_ulTicklessSuppressedTicks = 0U;
+
+__attribute__((weak)) void htPreSleepProcessing(TickType_t *pxExpectedIdleTime)
+{
+	(void)pxExpectedIdleTime;
+}
+
+__attribute__((weak)) void htPostSleepProcessing(TickType_t xCompletedTicks)
+{
+	(void)xCompletedTicks;
+}
+
+static TickType_t prvGetExpectedIdleTimeUnsafe(void)
+{
+	/* 有高于空闲优先级的就绪任务、空闲档多于 1 个任务、待回收任务或待补切换时，不能睡眠。 */
+	if ((htSchedGetTopReadyPriority() > (UBaseType_t)HT_IDLE_TASK) ||
+			(htListGetCurrentNumberOfItems(&(pxReadyTasksLists[HT_IDLE_TASK])) > 1U) ||
+			(htListGetCurrentNumberOfItems(&xTasksWaitingTermination) > 0U) ||
+			(htSchedulerHasPendingYield() == htTRUE)) {
+		return 0U;
+	}
+
+	if ((pxDelayedTaskList == NULL) || (pxOverflowDelayedTaskList == NULL)) {
+		return (TickType_t)htBLOCKED_INDEFINITELY;
+	}
+
+	if (htListGetCurrentNumberOfItems(pxDelayedTaskList) == 0U) {
+		if (htListGetCurrentNumberOfItems(pxOverflowDelayedTaskList) == 0U) {
+			return (TickType_t)htBLOCKED_INDEFINITELY;
+		}
+		/* 溢出链表有任务等待：只睡到 UINT32_MAX 为止，把 0xFFFFFFFF -> 0 的链表交换留给正常滴答。 */
+		return (xTickCount == (TickType_t)htBLOCKED_INDEFINITELY) ? 0U
+																  : ((TickType_t)htBLOCKED_INDEFINITELY - xTickCount);
+	}
+
+	if (xNextTaskUnblockTime > xTickCount) {
+		return xNextTaskUnblockTime - xTickCount;
+	}
+	return 0U;
+}
+
+TickType_t htTaskGetExpectedIdleTime(void)
+{
+	TickType_t xExpectedIdleTime;
+
+	htEnterCritical();
+	xExpectedIdleTime = prvGetExpectedIdleTimeUnsafe();
+	htExitCritical();
+
+	return xExpectedIdleTime;
+}
+
+htSleepModeStatus_t htTaskConfirmSleepModeStatus(void)
+{
+	if ((htSchedGetTopReadyPriority() > (UBaseType_t)HT_IDLE_TASK) ||
+			(htListGetCurrentNumberOfItems(&(pxReadyTasksLists[HT_IDLE_TASK])) > 1U) ||
+			(htListGetCurrentNumberOfItems(&xTasksWaitingTermination) > 0U) ||
+			(htSchedulerHasPendingYield() == htTRUE)) {
+		return HT_SLEEP_ABORT;
+	}
+
+	if ((pxDelayedTaskList != NULL) && (pxOverflowDelayedTaskList != NULL) &&
+			(htListGetCurrentNumberOfItems(pxDelayedTaskList) == 0U) &&
+			(htListGetCurrentNumberOfItems(pxOverflowDelayedTaskList) == 0U)) {
+		return HT_SLEEP_NO_TASKS_WAITING_TIMEOUT;
+	}
+
+	return HT_SLEEP_STANDARD;
+}
+
+uint32_t htTicklessGetSleepCount(void)
+{
+	return s_ulTicklessSleepCount;
+}
+
+uint32_t htTicklessGetSuppressedTicks(void)
+{
+	return s_ulTicklessSuppressedTicks;
+}
+#endif /* configUSE_TICKLESS_IDLE */
+
 /**
  * @brief 空闲任务主体：优先级最低，只在没有其他任务可运行时执行。
  *
  * @param[in] pvParameters 未使用。
  *
- * @note 每轮先回收已删除任务，再按配置决定是否让出 CPU、调用空闲钩子或打印统计。
+ * @note 每轮先回收已删除任务，再按配置决定是否让出 CPU、调用空闲钩子、进入 Tickless/WFI 休眠或打印统计。
  */
 static void htprvIdleTask(void *pvParameters)
 {
@@ -327,10 +413,26 @@ static void htprvIdleTask(void *pvParameters)
 		htTaskYield();
 #endif
 
-		/* 执行低功耗管理，可选择进入睡眠模式 */
+		/* 执行空闲钩子 */
 #if configUSE_IDLE_HOOK
-		/* 如果定义了空闲钩子函数，调用它 */
 		vApplicationIdleHook();
+#endif
+
+		/* Tickless 低功耗或轻量化 WFI 省电 */
+#if (configUSE_TICKLESS_IDLE != 0)
+		{
+			TickType_t xExpectedIdleTime = htTaskGetExpectedIdleTime();
+			if (xExpectedIdleTime >= (TickType_t)configEXPECTED_IDLE_TIME_BEFORE_SLEEP) {
+				htSuspendScheduler();
+				xExpectedIdleTime = htTaskGetExpectedIdleTime();
+				if (xExpectedIdleTime >= (TickType_t)configEXPECTED_IDLE_TIME_BEFORE_SLEEP) {
+					htPortSuppressTicksAndSleep(xExpectedIdleTime);
+				}
+				htResumeScheduler();
+			}
+		}
+#elif (configUSE_IDLE_WFI == 1)
+		htPortWaitForInterrupt();
 #endif
 
 		/* 在调试模式下，定期输出系统状态 */
@@ -361,37 +463,27 @@ static htTCB_t xIdleTaskTCB;
  *
  * @note 用函数内的静态变量记住 TCB，保证只创建一次。
  */
-#if (configGENERATE_RUN_TIME_STATS == 1)
-/** @brief 空闲任务的控制块，运行时间统计用它把空闲时间单独记账。 */
-static TaskHandle_t s_xIdleTaskHandle = NULL;
-#endif
-
 BaseType_t htprvCreateIdleTask(void)
 {
 	BaseType_t xReturn = htFAIL;
-	static htTCB_t *pxIdleTaskTCB = NULL;
 
 	/* 检查空闲任务是否已经创建 */
-	if (pxIdleTaskTCB == NULL) {
+	if (s_pxIdleTaskTCB == NULL) {
 #if (configTOTAL_HEAP_SIZE > 0U)
 		/* 创建空闲任务，使用最低优先级 */
 		xReturn = htTaskCreate(htprvIdleTask, "IDLE", configMINIMAL_STACK_SIZE, NULL,
 				HT_IDLE_TASK, /* 使用优先级0(最低) */
-				(TaskHandle_t *)&pxIdleTaskTCB);
+				(TaskHandle_t *)&s_pxIdleTaskTCB);
 #else
 		/* 没有堆：改用内核自己提供的静态存储 */
-		pxIdleTaskTCB = (htTCB_t *)htTaskCreateStatic(
+		s_pxIdleTaskTCB = (htTCB_t *)htTaskCreateStatic(
 				htprvIdleTask, "IDLE", configMINIMAL_STACK_SIZE, NULL, HT_IDLE_TASK, xIdleStackBuffer, &xIdleTaskTCB);
-		xReturn = (pxIdleTaskTCB != NULL) ? htPASS : htFAIL;
+		xReturn = (s_pxIdleTaskTCB != NULL) ? htPASS : htFAIL;
 #endif
 	} else {
 		/* 空闲任务已经存在 */
 		xReturn = htPASS;
 	}
-
-#if (configGENERATE_RUN_TIME_STATS == 1)
-	s_xIdleTaskHandle = (TaskHandle_t)pxIdleTaskTCB;
-#endif
 
 	return xReturn;
 }
@@ -399,7 +491,7 @@ BaseType_t htprvCreateIdleTask(void)
 #if (configGENERATE_RUN_TIME_STATS == 1)
 TaskHandle_t htTaskGetIdleHandle(void)
 {
-	return s_xIdleTaskHandle;
+	return (TaskHandle_t)s_pxIdleTaskTCB;
 }
 #endif
 
@@ -1349,6 +1441,58 @@ static void prvReadRunTimeCounters(uint64_t *pullTotal, uint64_t *pullIdle)
 }
 
 #endif /* configGENERATE_RUN_TIME_STATS */
+
+#if (configUSE_TICKLESS_IDLE != 0)
+void htTaskStepTick(TickType_t xTicksToJump)
+{
+	s_ulTicklessSleepCount++;
+	if (xTicksToJump == 0U) {
+		return;
+	}
+
+	htEnterCritical();
+
+	if ((pxDelayedTaskList != NULL) && (htListGetCurrentNumberOfItems(pxDelayedTaskList) > 0U) &&
+			(xNextTaskUnblockTime > xTickCount)) {
+		const TickType_t xMaxJump = xNextTaskUnblockTime - xTickCount;
+		if (xTicksToJump > xMaxJump) {
+			xTicksToJump = xMaxJump;
+		}
+	}
+
+	const TickType_t xPreviousTick = xTickCount;
+	xTickCount += xTicksToJump;
+	s_ulTicklessSuppressedTicks += (uint32_t)xTicksToJump;
+
+	if ((xTickCount < xPreviousTick) && (pxDelayedTaskList != NULL) && (pxOverflowDelayedTaskList != NULL)) {
+		htList_t *pxTemporary = pxDelayedTaskList;
+		pxDelayedTaskList = pxOverflowDelayedTaskList;
+		pxOverflowDelayedTaskList = pxTemporary;
+		prvResetNextTaskUnblockTime();
+	}
+
+#if (configGENERATE_RUN_TIME_STATS == 1)
+	if (s_ucTimerReady != 0U) {
+		const uint64_t ullSleepCycles = (uint64_t)xTicksToJump * (uint64_t)(configCPU_CLOCK_HZ / configTICK_RATE_HZ);
+		s_ullTotalCycles += ullSleepCycles;
+		s_ullIdleCycles += ullSleepCycles;
+		if (s_pxIdleTaskTCB != NULL) {
+			s_pxIdleTaskTCB->ullRunTimeCounter += ullSleepCycles;
+		} else if (pxCurrentTCB != NULL) {
+			pxCurrentTCB->ullRunTimeCounter += ullSleepCycles;
+		}
+		s_ulLastSampleCycles = portGET_RUN_TIME_COUNTER_VALUE();
+	}
+#endif
+
+	htTaskCheckDelayedTasks();
+	if (pxCurrentTCB != NULL) {
+		(void)htSchedulerNeedsSwitch();
+	}
+
+	htExitCritical();
+}
+#endif /* configUSE_TICKLESS_IDLE */
 
 /**
  * @brief 获取空闲任务占用 CPU 时间的百分比。

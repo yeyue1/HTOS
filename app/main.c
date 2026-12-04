@@ -27,6 +27,14 @@
 #include "htutils.h"
 #include "htwatchdog.h"
 
+#if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
+#include "htosAdaptation.h"
+#endif
+
+#if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
+#include "shell_port.h"
+#endif
+
 /* -------------------------------------------------------------------------- */
 /* 应用配置                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -42,7 +50,7 @@
    10 位 + " heap_min=" + 10 位 + " tasks=" + 10 位 + " last_err=" + 10 位 +
    " cpu=" + 3 位 + " idle=" + 3 位 + CRLF 合计 133 字节，因此取 160 留出余量。
    此值不得小于上述总和。 */
-#define APP_LOG_LINE_BYTES 160U /*!< 日志行缓冲，放在任务自己的栈上。 */
+#define APP_LOG_LINE_BYTES 200U /*!< 日志行缓冲，放在任务自己的栈上。 */
 /* 任务表：表头 23 字节 + 每任务约 25 字节，三个任务合计不到 100 字节，200 足够。
    仅当 configUSE_STATS_FORMATTING_FUNCTIONS 为 1 时才会用到。 */
 #define APP_TASK_STATS_BYTES 200U /*!< htTaskList() 的输出缓冲。 */
@@ -77,6 +85,7 @@
 #define APP_ERR_SCHEDULER_START 4U
 #define APP_ERR_TASK_MONITOR 5U
 #define APP_ERR_WATCHDOG 6U
+#define APP_ERR_SHELL 7U
 
 /* -------------------------------------------------------------------------- */
 /* 模块状态                                                                   */
@@ -377,6 +386,40 @@ static void prv_boot_banner(void)
 	APP_PUTS("==================================================\r\n");
 }
 
+#if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
+void mcd_htos_write(const char *buf, size_t len)
+{
+	if ((buf != NULL) && (len > 0U)) {
+		board_console_write_panic(buf, (uint32_t)len);
+	}
+}
+#endif
+
+#if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
+uint16_t htShellPortWrite(const char *data, uint16_t len)
+{
+	if ((data != NULL) && (len > 0U)) {
+		board_console_write(data, (uint32_t)len);
+	}
+	return len;
+}
+
+uint16_t htShellPortRead(char *data, uint16_t len)
+{
+	return (uint16_t)board_console_read(data, (uint32_t)len);
+}
+
+void htShellPortLedSet(int state)
+{
+	board_led_set((uint8_t)(state != 0));
+}
+
+void board_console_rx_isr_hook(void)
+{
+	shellPortNotifyRxFromISR();
+}
+#endif
+
 /* -------------------------------------------------------------------------- */
 /* 应用任务                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -430,6 +473,12 @@ static void prv_logger_task(void *param)
 		cursor = prv_u32(cursor, htGetCPUUsage());
 		cursor = prv_str(cursor, " idle=");
 		cursor = prv_u32(cursor, htGetIdleRunTimePercent());
+#if (configUSE_TICKLESS_IDLE != 0)
+		cursor = prv_str(cursor, " sleep=");
+		cursor = prv_u32(cursor, htTicklessGetSleepCount());
+		cursor = prv_str(cursor, " sup=");
+		cursor = prv_u32(cursor, htTicklessGetSuppressedTicks());
+#endif
 		cursor = prv_str(cursor, "\r\n");
 
 		board_console_write(line, (uint32_t)(cursor - line));
@@ -561,6 +610,18 @@ int main(void)
 		s_last_error = APP_ERR_WATCHDOG;
 		prv_fatal("watchdog registration", s_last_error);
 	}
+
+#if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
+	(void)mcd_htos_init();
+#endif
+
+#if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
+	if ((shellPortInit() != 0) || (shellPortCreateTask() != 0)) {
+		s_last_error = APP_ERR_SHELL;
+		prv_fatal("shell task", s_last_error);
+	}
+#endif
+
 	if (board_watchdog_init() != 0U) {
 		s_last_error = APP_ERR_WATCHDOG;
 		prv_fatal("IWDG init", s_last_error);

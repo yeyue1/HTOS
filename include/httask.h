@@ -374,4 +374,38 @@ BaseType_t htprvCreateIdleTask(void);
 TaskHandle_t htTaskGetIdleHandle(void);
 #endif
 
+/* ------------------------------------------------------------------ */
+/* 8. Tickless Idle 低功耗接口                                        */
+/* ------------------------------------------------------------------ */
+
+/** @brief 关中断后再次确认是否允许进入低功耗睡眠的返回值。 */
+typedef enum htSleepModeStatus {
+	HT_SLEEP_ABORT = 0, /**< 已有新任务就绪或有待切换请求，取消本次睡眠 */
+	HT_SLEEP_STANDARD = 1, /**< 仍有延时任务，在规定时间后醒来 */
+	HT_SLEEP_NO_TASKS_WAITING_TIMEOUT = 2 /**< 无任何有限延时任务，可无限期深睡 */
+} htSleepModeStatus_t;
+
+#if (configUSE_TICKLESS_IDLE != 0)
+/** @brief 计算当前从空闲进入休眠预计可抑制的最大 tick 数（htBLOCKED_INDEFINITELY 表示无定时唤醒）。 */
+TickType_t htTaskGetExpectedIdleTime(void);
+
+/** @brief 在关中断下二次核验睡眠前提，防止“检查-睡眠”窗口发生唤醒竞态。 */
+htSleepModeStatus_t htTaskConfirmSleepModeStatus(void);
+
+/** @brief 睡醒后批量补偿被抑制的 tick、交换回绕链表、累加空闲运行统计并唤醒到期任务。 */
+void htTaskStepTick(TickType_t xTicksToJump);
+
+/** @brief 查询系统累计进入 Tickless 睡眠的次数。 */
+uint32_t htTicklessGetSleepCount(void);
+
+/** @brief 查询系统累计被 Tickless 抑制跳过的 SysTick 总数。 */
+uint32_t htTicklessGetSuppressedTicks(void);
+
+/** @brief 睡眠前钩子（弱符号）：可修改预期休眠时间（置 0 取消）或执行 Stop 模式前置准备。 */
+void htPreSleepProcessing(TickType_t *pxExpectedIdleTime);
+
+/** @brief 睡醒后钩子（弱符号）：用于恢复外设时钟、同步 HAL 时基等，xCompletedTicks 为实际流逝节拍。 */
+void htPostSleepProcessing(TickType_t xCompletedTicks);
+#endif
+
 #endif /* HTTASK_H */

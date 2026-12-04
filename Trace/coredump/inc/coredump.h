@@ -80,7 +80,7 @@ struct thread_info_ops {
    * @param size Pointer to store memory area size
    * @return 0 on success, negative on error
    */
-  int32_t (*get_memarea)(struct thread_info_ops *, int32_t, uint32_t *,
+  int32_t (*get_memarea)(struct thread_info_ops *, int32_t, uintptr_t *,
                          uint32_t *);
 
   /** Private data for RTOS-specific implementations */
@@ -210,6 +210,16 @@ void mcd_mini_dump_ops(struct thread_info_ops *ops);
  * @retval          MCD_ERROR   failed.
  */
 int mcd_faultdump(mcd_output_mode_t output_mode);
+
+/**
+ * @brief Check whether a valid coredump is stored in the memory buffer.
+ */
+mcd_bool_t mcd_check_memory_coredump(void);
+
+/**
+ * @brief Print a stored memory coredump over the serial output in hex.
+ */
+int mcd_dump_memory_to_serial(void);
 
 /**
  * @brief Print coredump memory information at startup

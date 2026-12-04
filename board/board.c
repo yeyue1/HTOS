@@ -16,6 +16,13 @@
 
 #include "stm32f1xx_hal.h"
 #include "htconfig.h"
+#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+#include "htscheduler.h"
+#include "htsemaphore.h"
+#endif
+#if (configUSE_TICKLESS_IDLE != 0)
+#include "httask.h"
+#endif
 
 /*
  * HAL 时基（HAL_InitTick，HAL_UART_Transmit 的超时计时就靠它）与 RTOS tick 共用
@@ -80,6 +87,29 @@ static volatile uint32_t s_tx_head = 0U;
 static volatile uint32_t s_tx_tail = 0U;
 #endif
 
+#if (BOARD_CONSOLE_RX_ENABLE == 1)
+_Static_assert(
+		(BOARD_CONSOLE_RX_BUF_SIZE >= 16U) && ((BOARD_CONSOLE_RX_BUF_SIZE & (BOARD_CONSOLE_RX_BUF_SIZE - 1U)) == 0U),
+		"BOARD_CONSOLE_RX_BUF_SIZE must be a power of 2 >= 16");
+#define BOARD_CONSOLE_RX_MASK (BOARD_CONSOLE_RX_BUF_SIZE - 1U)
+static uint8_t s_rx_ring[BOARD_CONSOLE_RX_BUF_SIZE];
+static volatile uint32_t s_rx_head = 0U;
+static volatile uint32_t s_rx_tail = 0U;
+#endif
+
+#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+static htQUEUE_t s_console_tx_mutex_buf;
+static SemaphoreHandle_t s_console_tx_mutex = NULL;
+
+static uint8_t prv_console_can_lock(void)
+{
+	return ((s_console_tx_mutex != NULL) && (htSchedulerIsStarted() == htTRUE) && (uxCriticalNesting == 0U) &&
+				   (__get_IPSR() == 0U) && (__get_PRIMASK() == 0U) && (__get_BASEPRI() == 0U))
+				   ? 1U
+				   : 0U;
+}
+#endif
+
 /* -------------------------------------------------------------------------- */
 /* HAL MSP 钩子                                                               */
 /* -------------------------------------------------------------------------- */
@@ -140,8 +170,8 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
 	gpio.Speed = GPIO_SPEED_FREQ_HIGH;
 	HAL_GPIO_Init(BOARD_CONSOLE_DE_GPIO_PORT, &gpio);
 
-#if (BOARD_CONSOLE_ASYNC_TX == 1)
-	/* 异步发送模式：USART3 中断优先级必须 >= configMAX_SYSCALL_INTERRUPT_PRIORITY（数值更大），
+#if (BOARD_CONSOLE_ASYNC_TX == 1) || (BOARD_CONSOLE_RX_ENABLE == 1)
+	/* 异步收发模式：USART3 中断优先级必须 >= configMAX_SYSCALL_INTERRUPT_PRIORITY（数值更大），
 	 * 避免抢占 BASEPRI 保护区内的临界区代码；默认取 10U。 */
 	HAL_NVIC_SetPriority(USART3_IRQn, 10U, 0U);
 	HAL_NVIC_EnableIRQ(USART3_IRQn);
@@ -250,6 +280,16 @@ void board_console_init(void)
 
 	/* 这里若失败就没有控制台可以喊了：横幅干脆不出现，这本身就是诊断信息。 */
 	(void)HAL_UART_Init(&s_console);
+
+#if (BOARD_CONSOLE_RX_ENABLE == 1)
+	s_rx_head = 0U;
+	s_rx_tail = 0U;
+	BOARD_CONSOLE_UART->CR1 |= USART_CR1_RXNEIE;
+#endif
+
+#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	s_console_tx_mutex = htSemaphoreCreateRecursiveMutexStatic(&s_console_tx_mutex_buf);
+#endif
 }
 
 /**
@@ -290,6 +330,17 @@ static void prv_console_tx(const char *text, uint32_t length)
 	}
 #else
 	uint32_t attempt;
+	HAL_StatusTypeDef status = HAL_BUSY;
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	uint8_t locked = 0U;
+
+	if (prv_console_can_lock() != 0U) {
+		if (htSemaphoreTakeRecursive(s_console_tx_mutex, (TickType_t)BOARD_CONSOLE_TX_TIMEOUT_MS) != htPASS) {
+			return;
+		}
+		locked = 1U;
+	}
+#endif
 
 	/* RS485 是半双工：先使能驱动器，发完再把总线放开，让适配器有机会回话。
 	   HAL_UART_Transmit() 是在 TC 之后才返回的，也就是最后一个停止位已经移出
@@ -299,22 +350,66 @@ static void prv_console_tx(const char *text, uint32_t length)
 	/* 只在外设仍然忙（一个字节都还没排队）时才重试：对已经开始往外移位的数据块
 	   重发，会让它的前缀在总线上出现两遍。详见 board.h 里的说明。 */
 	for (attempt = 0U; attempt < BOARD_CONSOLE_TX_RETRIES; attempt++) {
-		if (HAL_UART_Transmit(&s_console, (const uint8_t *)text, (uint16_t)length, BOARD_CONSOLE_TX_TIMEOUT_MS) !=
-				HAL_BUSY) {
+		status = HAL_UART_Transmit(&s_console, (const uint8_t *)text, (uint16_t)length, BOARD_CONSOLE_TX_TIMEOUT_MS);
+		if (status != HAL_BUSY) {
 			break;
 		}
 	}
 
-	HAL_GPIO_WritePin(BOARD_CONSOLE_DE_GPIO_PORT, BOARD_CONSOLE_DE_PIN, GPIO_PIN_RESET);
+	if (status != HAL_BUSY) {
+		HAL_GPIO_WritePin(BOARD_CONSOLE_DE_GPIO_PORT, BOARD_CONSOLE_DE_PIN, GPIO_PIN_RESET);
+	}
+
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	if (locked != 0U) {
+		(void)htSemaphoreGiveRecursive(s_console_tx_mutex);
+	}
+#endif
 #endif
 }
 
-#if (BOARD_CONSOLE_ASYNC_TX == 1)
+#if (BOARD_CONSOLE_RX_ENABLE == 1)
+__attribute__((weak)) void board_console_rx_isr_hook(void) {}
+
+uint32_t board_console_read(char *buf, uint32_t max_len)
+{
+	uint32_t count = 0U;
+
+	if ((buf == NULL) || (max_len == 0U)) {
+		return 0U;
+	}
+
+	while ((count < max_len) && (s_rx_tail != s_rx_head)) {
+		buf[count] = (char)s_rx_ring[s_rx_tail];
+		s_rx_tail = (s_rx_tail + 1U) & BOARD_CONSOLE_RX_MASK;
+		count++;
+	}
+
+	return count;
+}
+#endif
+
+#if (BOARD_CONSOLE_ASYNC_TX == 1) || (BOARD_CONSOLE_RX_ENABLE == 1)
 void board_console_irq_handler(void)
 {
 	const uint32_t sr = BOARD_CONSOLE_UART->SR;
 	const uint32_t cr1 = BOARD_CONSOLE_UART->CR1;
 
+#if (BOARD_CONSOLE_RX_ENABLE == 1)
+	if ((sr & (USART_SR_RXNE | USART_SR_ORE)) != 0U) {
+		const uint8_t rx_byte = (uint8_t)(BOARD_CONSOLE_UART->DR & 0xFFU);
+		if ((sr & USART_SR_RXNE) != 0U) {
+			const uint32_t next_head = (s_rx_head + 1U) & BOARD_CONSOLE_RX_MASK;
+			if (next_head != s_rx_tail) {
+				s_rx_ring[s_rx_head] = rx_byte;
+				s_rx_head = next_head;
+			}
+			board_console_rx_isr_hook();
+		}
+	}
+#endif
+
+#if (BOARD_CONSOLE_ASYNC_TX == 1)
 	if (((sr & USART_SR_TXE) != 0U) && ((cr1 & USART_CR1_TXEIE) != 0U)) {
 		if (s_tx_tail != s_tx_head) {
 			const uint8_t byte = s_tx_ring[s_tx_tail];
@@ -337,6 +432,9 @@ void board_console_irq_handler(void)
 			BOARD_CONSOLE_UART->CR1 |= USART_CR1_TXEIE;
 		}
 	}
+#else
+	(void)cr1;
+#endif
 }
 #endif
 
@@ -389,8 +487,23 @@ void board_console_write_panic(const char *text, uint32_t length)
 	}
 
 	/* 关闭异步发送中断并绕过 HAL_UART 句柄锁与 SysTick，直接拉高 RS485 DE 并按 TXE/TC 轮询发送。 */
+#if (BOARD_CONSOLE_ASYNC_TX == 1)
+	const uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+#endif
 	BOARD_CONSOLE_UART->CR1 &= ~(USART_CR1_TXEIE | USART_CR1_TCIE);
 	BOARD_CONSOLE_DE_GPIO_PORT->BSRR = (uint32_t)BOARD_CONSOLE_DE_PIN;
+
+#if (BOARD_CONSOLE_ASYNC_TX == 1)
+	while (s_tx_tail != s_tx_head) {
+		uint32_t spin = 200000U;
+		while (((BOARD_CONSOLE_UART->SR & USART_SR_TXE) == 0U) && (spin > 0U)) {
+			spin--;
+		}
+		BOARD_CONSOLE_UART->DR = s_tx_ring[s_tx_tail];
+		s_tx_tail = (s_tx_tail + 1U) & BOARD_CONSOLE_TX_MASK;
+	}
+#endif
 
 	for (index = 0U; index < length; index++) {
 		uint32_t spin = 200000U;
@@ -408,6 +521,9 @@ void board_console_write_panic(const char *text, uint32_t length)
 	}
 
 	BOARD_CONSOLE_DE_GPIO_PORT->BSRR = ((uint32_t)BOARD_CONSOLE_DE_PIN << 16U);
+#if (BOARD_CONSOLE_ASYNC_TX == 1)
+	__set_PRIMASK(primask);
+#endif
 }
 
 /* -------------------------------------------------------------------------- */
@@ -471,3 +587,23 @@ void board_led_toggle(void)
 {
 	HAL_GPIO_TogglePin(BOARD_LED_GPIO_PORT, BOARD_LED_PIN);
 }
+
+void board_led_set(uint8_t on)
+{
+	HAL_GPIO_WritePin(BOARD_LED_GPIO_PORT, BOARD_LED_PIN, (on != 0U) ? BOARD_LED_ON : BOARD_LED_OFF);
+}
+
+#if (configUSE_TICKLESS_IDLE != 0)
+extern __IO uint32_t uwTick;
+
+/**
+ * @brief Tickless 睡醒后补齐 HAL 时基 uwTick，保证 HAL_GetTick() 与串口超时不漂移。
+ */
+void htPostSleepProcessing(TickType_t xCompletedTicks)
+{
+	const uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	uwTick += (uint32_t)xCompletedTicks;
+	__set_PRIMASK(primask);
+}
+#endif

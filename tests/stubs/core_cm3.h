@@ -63,6 +63,20 @@ extern CoreDebug_Type htHostCoreDebug; /**< 主机侧 CoreDebug 替身。 */
 #define DWT_CTRL_CYCCNTENA_Msk (1UL << 0U)
 /** ICSR 的 bit28：写 1 挂起 PendSV，上下文切换靠它触发。 */
 #define SCB_ICSR_PENDSVSET_Msk (1UL << 28U)
+/** ICSR 的 bit25：写 1 清除 SysTick 挂起标志，防止 Tickless 醒来双计。 */
+#define SCB_ICSR_PENDSTCLR_Msk (1UL << 25U)
+
+typedef struct {
+	volatile uint32_t CTRL;
+	volatile uint32_t LOAD;
+	volatile uint32_t VAL;
+	volatile const uint32_t CALIB;
+} SysTick_Type;
+
+extern SysTick_Type htHostSysTick;
+#define SysTick (&htHostSysTick)
+#define SysTick_CTRL_ENABLE_Msk (1UL << 0U)
+#define SysTick_CTRL_COUNTFLAG_Msk (1UL << 16U)
 
 /** 两个内核异常号，与 ARM 的定义一致（系统异常用负数编号）。 */
 typedef enum { PendSV_IRQn = -2, SysTick_IRQn = -1 } IRQn_Type;
@@ -89,6 +103,7 @@ static inline void __disable_irq(void) {}
 static inline void __enable_irq(void) {}
 static inline void __DSB(void) {}
 static inline void __ISB(void) {}
+static inline void __WFI(void) {}
 
 /* PRIMASK / BASEPRI 在主机上没有对应物：保存/恢复对恒为 0，让临界区代码照常编译通过。 */
 static inline uint32_t __get_PRIMASK(void)

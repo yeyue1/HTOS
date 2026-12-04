@@ -86,6 +86,8 @@ jobs:
             portable/Host/htPort.h \
             app/main.c \
             board/board.c board/board.h board/retarget.c board/stm32f1xx_hal_conf.h board/stm32f1xx_it.c \
+            Trace/coredump/osal/htosAdaptation.h Trace/coredump/osal/htosAdaptation.c \
+            lettershell/src/shell_port.h lettershell/src/shell_port.c lettershell/src/shell_cfg_user.h \
             tests/stubs/core_cm3.h tests/stubs/stm32f1xx.h tests/stubs/stm32f1xx_hal.h \
             tests/test_*.c
 
@@ -99,6 +101,7 @@ jobs:
             -DconfigUSE_LATENCY_STATS=1 -DconfigUSE_STATS_FORMATTING_FUNCTIONS=1 \
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
+            -DconfigUSE_TICKLESS_IDLE=1 \
             -Iinclude -Iportable/Host -Itests/stubs
 
       - name: Verify HAL-free kernel boundary
@@ -114,6 +117,7 @@ jobs:
             -DconfigUSE_LATENCY_STATS=1 -DconfigUSE_STATS_FORMATTING_FUNCTIONS=1 \
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
+            -DconfigUSE_TICKLESS_IDLE=1 \
             -Iinclude -Iportable/Host -Itests/stubs \
             kernel/*.c
 
@@ -121,6 +125,11 @@ jobs:
         run: |
           clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
             -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            -Itests/stubs -Iinclude -Iportable/Cortex-M \
+            portable/Cortex-M/htPortContext.c
+          clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
+            -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            -DconfigUSE_TICKLESS_IDLE=1 \
             -Itests/stubs -Iinclude -Iportable/Cortex-M \
             portable/Cortex-M/htPortContext.c
 
@@ -136,6 +145,7 @@ jobs:
             -DconfigUSE_LATENCY_STATS=1 -DconfigUSE_STATS_FORMATTING_FUNCTIONS=1 \
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
+            -DconfigUSE_TICKLESS_IDLE=1 \
             -Iinclude -Iportable/Host -Itests/stubs \
             kernel/*.c
 
@@ -181,5 +191,8 @@ jobs:
             -DHTOS_USE_TIMERS=ON \
             -DHTOS_USE_EVENT_GROUPS=ON \
             -DHTOS_USE_BLOCK_POOL=ON \
-            -DHTOS_ASYNC_CONSOLE=ON
+            -DHTOS_ASYNC_CONSOLE=ON \
+            -DHTOS_USE_COREDUMP=ON \
+            -DHTOS_USE_SHELL=ON \
+            -DHTOS_USE_TICKLESS_IDLE=ON
           cmake --build build/ci-all

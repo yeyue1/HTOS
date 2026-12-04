@@ -31,9 +31,9 @@ void SysTick_Handler(void)
 	htSchedulerTickHandler();
 }
 
-#if (BOARD_CONSOLE_ASYNC_TX == 1)
+#if (BOARD_CONSOLE_ASYNC_TX == 1) || (BOARD_CONSOLE_RX_ENABLE == 1)
 /**
- * @brief USART3 中断服务函数：仅在启用 BOARD_CONSOLE_ASYNC_TX 时参与编译。
+ * @brief USART3 中断服务函数：仅在启用 BOARD_CONSOLE_ASYNC_TX 或 BOARD_CONSOLE_RX_ENABLE 时参与编译。
  */
 void USART3_IRQHandler(void)
 {

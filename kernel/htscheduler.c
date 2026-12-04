@@ -272,3 +272,11 @@ BaseType_t htSchedulerIsStarted(void)
 {
 	return (xSchedulerState == HT_SCHEDULER_NOT_STARTED) ? htFALSE : htTRUE;
 }
+
+/**
+ * @brief 是否存在待补的上下文切换请求。
+ */
+BaseType_t htSchedulerHasPendingYield(void)
+{
+	return xYieldPending;
+}

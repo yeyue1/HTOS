@@ -458,13 +458,13 @@ typedef struct shell_command
     {
         struct
         {
-            unsigned char permission : 8;                       /**< command权限 */
-            ShellCommandType type : 4;                          /**< command类型 */
-            unsigned char enableUnchecked : 1;                  /**< 在未校验密码的情况下可用 */
-            unsigned char disableReturn : 1;                    /**< 禁用返回值输出 */
-            unsigned char readOnly : 1;                         /**< 只读 */
-            unsigned char reserve : 1;                          /**< 保留 */
-            unsigned char paramNum : 4;                         /**< 参数数量 */
+            unsigned int permission : 8;                        /**< command权限 */
+            unsigned int type : 4;                              /**< command类型 */
+            unsigned int enableUnchecked : 1;                   /**< 在未校验密码的情况下可用 */
+            unsigned int disableReturn : 1;                     /**< 禁用返回值输出 */
+            unsigned int readOnly : 1;                          /**< 只读 */
+            unsigned int reserve : 1;                           /**< 保留 */
+            unsigned int paramNum : 4;                          /**< 参数数量 */
         } attrs;
         int value;
     } attr;                                                     /**< 属性 */

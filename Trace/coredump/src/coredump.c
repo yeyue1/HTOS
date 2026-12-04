@@ -155,12 +155,12 @@ static void fill_program_header(
 
 static void fill_note_base(elf_note_base_t *note, const char *note_name, elf_word type, elf_word descsz)
 {
-	note->namesz = strlen(note_name) + 1;
+	note->namesz = (elf_word)(strlen(note_name) + 1U);
 	note->descsz = descsz;
 	note->type = type;
 	mcd_memcpy(note->name, note_name, note->namesz);
-	if (note->namesz & 3)
-		memset(&note->name[note->namesz], 0, note->namesz & 3);
+	if (note->namesz & 3U)
+		memset(&note->name[note->namesz], 0, 4U - (note->namesz & 3U));
 }
 
 /*  fill prstatus struct in note segment */
@@ -198,34 +198,35 @@ static void fill_one_threads_regset(core_regset_type *core_regset, fp_regset_typ
 	}
 }
 
-static void addr_align(uint32_t *addr, uint32_t *memlen)
+static void addr_align(uintptr_t *addr, uint32_t *memlen)
 {
-	*memlen += ((*addr) & (~CORE_MEM_LINE_MASK));
-	*addr &= CORE_MEM_LINE_MASK;
+	*memlen += (uint32_t)((*addr) & ((uintptr_t)0x3FU));
+	*addr &= ~(uintptr_t)0x3FU;
 }
 
 void mcd_gen_coredump(struct thread_info_ops *ops)
 {
 	int note_size;
-	uint32_t addr, memlen;
+	uintptr_t addr;
+	uint32_t memlen;
 
 	int segment_count = ops->get_memarea_count(ops) + 1;
-	fill_core_file_header(&m_ctx.tmp.elf_header, segment_count);
+	fill_core_file_header(&m_ctx.tmp.elf_header, (uint16_t)segment_count);
 	m_ctx.writeout_func((uint8_t *)&m_ctx.tmp.elf_header, sizeof(elf_ehdr_t));
 
-	m_ctx.file_off = sizeof(elf_ehdr_t) + segment_count * sizeof(elf_phdr_t);
+	m_ctx.file_off = (elf_off)(sizeof(elf_ehdr_t) + (size_t)segment_count * sizeof(elf_phdr_t));
 
 	if (m_ctx.with_fp)
-		note_size = (sizeof(elf_note_prstatus_t) + sizeof(elf_note_fpreg_entry_t)) * ops->get_threads_count(ops);
+		note_size = (int)((sizeof(elf_note_prstatus_t) + sizeof(elf_note_fpreg_entry_t)) * (size_t)ops->get_threads_count(ops));
 	else
-		note_size = sizeof(elf_note_prstatus_t) * ops->get_threads_count(ops);
-	fill_program_header(&m_ctx.tmp.program_header, PT_NOTE, 0, note_size, 0, PF_R);
+		note_size = (int)(sizeof(elf_note_prstatus_t) * (size_t)ops->get_threads_count(ops));
+	fill_program_header(&m_ctx.tmp.program_header, PT_NOTE, 0, (elf_off)note_size, 0, PF_R);
 	m_ctx.writeout_func((uint8_t *)&m_ctx.tmp.program_header, sizeof(elf_phdr_t));
 
 	for (int i = 0; i < ops->get_memarea_count(ops); i++) {
 		ops->get_memarea(ops, i, &addr, &memlen);
 		addr_align(&addr, &memlen);
-		fill_program_header(&m_ctx.tmp.program_header, PT_LOAD, addr, memlen, memlen, PF_R | PF_W);
+		fill_program_header(&m_ctx.tmp.program_header, PT_LOAD, (elf_addr)addr, (elf_off)memlen, (elf_off)memlen, PF_R | PF_W);
 		m_ctx.writeout_func((uint8_t *)&m_ctx.tmp.program_header, sizeof(elf_phdr_t));
 	}
 
@@ -238,7 +239,7 @@ void mcd_gen_coredump(struct thread_info_ops *ops)
 	for (int i = 0; i < ops->get_memarea_count(ops); i++) {
 		ops->get_memarea(ops, i, &addr, &memlen);
 		addr_align(&addr, &memlen);
-		m_ctx.writeout_func((uint8_t *)addr, memlen);
+		m_ctx.writeout_func((uint8_t *)addr, (int)memlen);
 	}
 }
 
@@ -246,20 +247,21 @@ int32_t mcd_corefile_size(struct thread_info_ops *ops)
 {
 	int elf_size = 0;
 	int segment_count;
-	uint32_t addr, memlen;
+	uintptr_t addr;
+	uint32_t memlen;
 
 	segment_count = ops->get_memarea_count(ops) + 1;
-	elf_size = sizeof(elf_ehdr_t) + segment_count * sizeof(elf_phdr_t);
+	elf_size = (int)(sizeof(elf_ehdr_t) + (size_t)segment_count * sizeof(elf_phdr_t));
 
 	if (m_ctx.with_fp)
-		elf_size += (sizeof(elf_note_prstatus_t) + sizeof(elf_note_fpreg_entry_t)) * ops->get_threads_count(ops);
+		elf_size += (int)((sizeof(elf_note_prstatus_t) + sizeof(elf_note_fpreg_entry_t)) * (size_t)ops->get_threads_count(ops));
 	else
-		elf_size += sizeof(elf_note_prstatus_t) * ops->get_threads_count(ops);
+		elf_size += (int)(sizeof(elf_note_prstatus_t) * (size_t)ops->get_threads_count(ops));
 
 	for (int i = 0; i < ops->get_memarea_count(ops); i++) {
 		ops->get_memarea(ops, i, &addr, &memlen);
 		addr_align(&addr, &memlen);
-		elf_size += memlen;
+		elf_size += (int)memlen;
 	}
 
 	return elf_size;
@@ -281,29 +283,36 @@ int32_t mcd_multi_dump_size(void)
 
 static int32_t minidump_thr_cnts(struct thread_info_ops *ops)
 {
+	(void)ops;
 	return 1;
 }
 
 static int32_t minidump_cur_idx(struct thread_info_ops *ops)
 {
+	(void)ops;
 	return 0;
 }
 
 static void minidump_thr_rset(
 		struct thread_info_ops *ops, int32_t idx, core_regset_type *core_regset, fp_regset_type *fp_regset)
 {
+	(void)ops;
+	(void)idx;
 	mcd_memcpy(core_regset, get_cur_core_regset_address(), sizeof(core_regset_type));
 	mcd_memcpy(fp_regset, get_cur_fp_regset_address(), sizeof(fp_regset_type));
 }
 
 static int32_t minidump_mem_cnts(struct thread_info_ops *ops)
 {
+	(void)ops;
 	return 1;
 }
 
-static int32_t minidump_memarea(struct thread_info_ops *ops, int32_t idx, uint32_t *addr, uint32_t *memlen)
+static int32_t minidump_memarea(struct thread_info_ops *ops, int32_t idx, uintptr_t *addr, uint32_t *memlen)
 {
-	*addr = current_core_regset.sp;
+	(void)ops;
+	(void)idx;
+	*addr = (uintptr_t)current_core_regset.sp;
 	*memlen = m_ctx.stack_size;
 	return 0;
 }

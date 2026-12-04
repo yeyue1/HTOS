@@ -14,7 +14,10 @@
 #include "registers.h"
 
 /* ARM Architecture Detection */
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(MCD_FORCE_ARM32)
+#define MCD_ARM_ARCH_64BIT 0
+#define MCD_ARM_ARCH_32BIT 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
 #define MCD_ARM_ARCH_64BIT 1
 #define MCD_ARM_ARCH_32BIT 0
 #elif defined(__arm__) || defined(_M_ARM) || defined(__ARM_ARCH)

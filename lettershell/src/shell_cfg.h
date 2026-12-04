@@ -14,6 +14,8 @@
 
 #ifdef SHELL_CFG_USER
 #include SHELL_CFG_USER
+#elif defined(HTOS_USE_SHELL)
+#include "shell_cfg_user.h"
 #endif
 
 #ifndef SHELL_TASK_WHILE

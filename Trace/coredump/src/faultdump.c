@@ -22,7 +22,7 @@
 
 /* Static memory buffer for coredump storage */
 #ifndef PKG_MCOREDUMP_MEMORY_SIZE
-#define COREDUMP_MEMORY_SIZE (1) /* Default 8KB buffer size */
+#define COREDUMP_MEMORY_SIZE (64U)
 #else
 #define COREDUMP_MEMORY_SIZE PKG_MCOREDUMP_MEMORY_SIZE
 #endif
@@ -34,25 +34,21 @@ typedef struct {
   uint8_t data[COREDUMP_MEMORY_SIZE]; /* Coredump data buffer */
 } coredump_memory_t;
 
-/* Static memory buffer for coredump storage - must persist across resets */
+/* Static memory buffer for coredump storage */
+#if defined(MCD_USE_NOINIT_SECTION) && (MCD_USE_NOINIT_SECTION == 1)
 #if defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050)
-/* ARM Compiler V6 (armclang) - use custom section with UNINIT attribute in
- * scatter file */
 static coredump_memory_t coredump_memory_buffer
     __attribute__((section(".bss.NoInit")));
 #elif defined(__GNUC__)
-/* GCC - use .noinit section (not initialized by startup code) */
 static coredump_memory_t coredump_memory_buffer
     __attribute__((section(".noinit")));
 #elif defined(__ARMCC_VERSION) && (__ARMCC_VERSION < 6010050)
-/* ARM Compiler 5 (armcc) - use custom section */
 static coredump_memory_t coredump_memory_buffer
     __attribute__((section(".bss.NoInit"), zero_init));
 #else
-/* Fallback for other compilers - normal static allocation */
-#warning                                                                       \
-    "MCoreDump: Unknown compiler, coredump buffer may not persist across resets"
-#warning "MCoreDump: Data will be lost after system reset"
+static coredump_memory_t coredump_memory_buffer;
+#endif
+#else
 static coredump_memory_t coredump_memory_buffer;
 #endif
 
@@ -165,12 +161,12 @@ mcd_bool_t mcd_check_memory_coredump(void) {
 void mcd_print_memoryinfo(void) {
   mcd_print("\n=== MCoreDump Memory Check ===\n");
   mcd_print("Memory buffer address: 0x%08X\n",
-            (uint32_t)&coredump_memory_buffer);
-  mcd_print("Buffer size: %d bytes\n", sizeof(coredump_memory_t));
+            (unsigned int)(uintptr_t)&coredump_memory_buffer);
+  mcd_print("Buffer size: %d bytes\n", (int)sizeof(coredump_memory_t));
 
   if (mcd_check_memory_coredump()) {
     mcd_print("*** COREDUMP FOUND IN MEMORY ***\n");
-    mcd_print("Data size: %d bytes\n", coredump_memory_buffer.data_size);
+    mcd_print("Data size: %d bytes\n", (int)coredump_memory_buffer.data_size);
 #ifdef PKG_USING_MCOREDUMP_FILESYSTEM
     mcd_print("Use 'mcd_dump_filesystem' command to save to filesystem.\n");
 #endif /* PKG_USING_MCOREDUMP_FILESYSTEM */
@@ -312,7 +308,8 @@ int mcd_faultdump_ex(mcd_output_mode_t output_mode) {
 
     mcd_irq_state_t irq_save = mcd_irq_disable();
 
-    serial_crc32 = 0xFFFFFFFF;
+    serial_crc32 = 0xFFFFFFFFU;
+    serial_byte_count = 0U;
 
     mcd_print("coredump start : {\n");
     mcd_multi_dump();
@@ -320,7 +317,7 @@ int mcd_faultdump_ex(mcd_output_mode_t output_mode) {
 
     serial_crc32 = ~serial_crc32;
 
-    mcd_print("crc32 : %08x\n", serial_crc32);
+    mcd_print("crc32 : %08x\n", (unsigned int)serial_crc32);
 
     mcd_irq_enable(irq_save);
   } else if (output_mode == MCD_OUTPUT_MEMORY) {
@@ -346,22 +343,22 @@ int mcd_faultdump_ex(mcd_output_mode_t output_mode) {
       coredump_memory_buffer.magic = COREDUMP_MEMORY_MAGIC;
       coredump_memory_buffer.data_size = memory_write_ctx.offset;
       coredump_memory_buffer.crc32 =
-          mcd_crc32b(coredump_memory_buffer.data, memory_write_ctx.offset,
-                     0xFFFFFFFF) ^
-          0xFFFFFFFF;
+          mcd_crc32b(coredump_memory_buffer.data, (int32_t)memory_write_ctx.offset,
+                     0xFFFFFFFFU) ^
+          0xFFFFFFFFU;
 
       mcd_println("Coredump saved to memory buffer:\n");
-      mcd_println("  Address: 0x%08X", (uint32_t)&coredump_memory_buffer);
-      mcd_println("  Size: %d bytes", memory_write_ctx.offset);
-      mcd_println("  CRC32: 0x%08X", coredump_memory_buffer.crc32);
+      mcd_println("  Address: 0x%08X", (unsigned int)(uintptr_t)&coredump_memory_buffer);
+      mcd_println("  Size: %d bytes", (int)memory_write_ctx.offset);
+      mcd_println("  CRC32: 0x%08X", (unsigned int)coredump_memory_buffer.crc32);
     } else {
       mcd_println("ERROR: Memory buffer overflow or no data written");
       mcd_println("=== MCoreDump Memory Storage Failed ===\n");
       return MCD_ERROR;
     }
-  }
 
-  mcd_println("=== MCoreDump Memory Storage Completed ===\n");
+    mcd_println("=== MCoreDump Memory Storage Completed ===\n");
+  }
 
   return MCD_OK;
 }
@@ -420,7 +417,7 @@ int mcd_faultdump(mcd_output_mode_t output_mode) {
  *
  * @return int MCD_OK on success, error code on failure
  */
-static int mcd_dump_memory(void) {
+int mcd_dump_memory_to_serial(void) {
   if (!mcd_check_memory_coredump()) {
     mcd_print("No valid coredump found in memory buffer.\n");
     return MCD_ERROR;
@@ -428,26 +425,26 @@ static int mcd_dump_memory(void) {
 
   /* Verify CRC32 */
   uint32_t calculated_crc =
-      mcd_crc32b(coredump_memory_buffer.data, coredump_memory_buffer.data_size,
-                 0xFFFFFFFF) ^
-      0xFFFFFFFF;
+      mcd_crc32b(coredump_memory_buffer.data, (int32_t)coredump_memory_buffer.data_size,
+                 0xFFFFFFFFU) ^
+      0xFFFFFFFFU;
 
   if (calculated_crc != coredump_memory_buffer.crc32) {
     mcd_print("ERROR: Coredump data corruption detected (CRC mismatch)!\n");
     mcd_print("Expected: 0x%08X, Calculated: 0x%08X\n",
-              coredump_memory_buffer.crc32, calculated_crc);
+              (unsigned int)coredump_memory_buffer.crc32, (unsigned int)calculated_crc);
     return MCD_ERROR;
   }
 
   mcd_print("\n=== MCoreDump Memory Data Serial Output ===\n");
   mcd_print("Coredump found in memory buffer:\n");
-  mcd_print("  Address: 0x%08X\n", (uint32_t)&coredump_memory_buffer);
-  mcd_print("  Size: %d bytes\n", coredump_memory_buffer.data_size);
-  mcd_print("  CRC32: 0x%08X\n", coredump_memory_buffer.crc32);
+  mcd_print("  Address: 0x%08X\n", (unsigned int)(uintptr_t)&coredump_memory_buffer);
+  mcd_print("  Size: %d bytes\n", (int)coredump_memory_buffer.data_size);
+  mcd_print("  CRC32: 0x%08X\n", (unsigned int)coredump_memory_buffer.crc32);
   mcd_print("\n");
 
   /* Calculate and display CRC32 for serial output */
-  uint32_t serial_crc = 0xFFFFFFFF;
+  uint32_t serial_crc = 0xFFFFFFFFU;
   uint32_t byte_count = 0;
 
   mcd_print("coredump start : {\n");
@@ -455,18 +452,18 @@ static int mcd_dump_memory(void) {
   /* Print coredump data in hex format */
   for (uint32_t i = 0; i < coredump_memory_buffer.data_size; i++) {
     uint8_t b = coredump_memory_buffer.data[i];
-    serial_crc = mcd_crc32b(&b, 1, serial_crc) ^ 0xFFFFFFFF;
-    mcd_print("%02x", b);
+    serial_crc = mcd_crc32b(&b, 1, serial_crc) ^ 0xFFFFFFFFU;
+    mcd_print("%02x", (unsigned int)b);
     byte_count++;
   }
 
   mcd_print("\n} coredump end\n");
 
   serial_crc = ~serial_crc;
-  mcd_print("crc32 : %08x\n", serial_crc);
-  mcd_print("bytes : %d\n", byte_count);
+  mcd_print("crc32 : %08x\n", (unsigned int)serial_crc);
+  mcd_print("bytes : %d\n", (int)byte_count);
   mcd_print("=== MCoreDump Memory Data Serial Output Completed ===\n\n");
 
   return MCD_OK;
 }
-MCD_CMD_EXPORT(mcd_dump_memory, Print memory coredump via serial);
+MCD_CMD_EXPORT(mcd_dump_memory_to_serial, Print memory coredump via serial);
