@@ -216,6 +216,19 @@ static inline uint32_t htPortReverseBits(uint32_t ulValue)
 	return (uint32_t)__RBIT(ulValue);
 }
 
+/** @brief 轻量化等待中断指令（__DSB + __WFI + __ISB），供空闲任务省电。 */
+static inline void htPortWaitForInterrupt(void)
+{
+	__DSB();
+	__WFI();
+	__ISB();
+}
+
+#if (configUSE_TICKLESS_IDLE != 0)
+/** @brief 抑制 SysTick 并进入低功耗休眠，醒来后精准补偿 tick 与残留计数。 */
+void htPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 3. 上下文切换、栈帧构造与硬 Fault 现场                              */
 /* ------------------------------------------------------------------ */

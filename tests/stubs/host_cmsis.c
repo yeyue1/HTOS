@@ -11,3 +11,4 @@
 
 DWT_Type htHostDwt; /**< 主机侧 DWT 替身，CYCCNT 就是一块普通内存。 */
 CoreDebug_Type htHostCoreDebug; /**< 主机侧 CoreDebug 替身，只有 DEMCR 一位有意义。 */
+SysTick_Type htHostSysTick; /**< 主机侧 SysTick 替身，供端口语法检查与测试复用。 */

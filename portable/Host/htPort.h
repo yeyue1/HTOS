@@ -127,6 +127,16 @@ static inline uint32_t htPortReverseBits(uint32_t ulValue)
 	return ulResult;
 }
 
+static inline void htPortWaitForInterrupt(void) {}
+
+#if (configUSE_TICKLESS_IDLE != 0)
+void htTaskStepTick(TickType_t xTicksToJump);
+static inline void htPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
+{
+	htTaskStepTick(xExpectedIdleTime);
+}
+#endif
+
 static inline StackType_t *htPortInitialiseStack(StackType_t *pxTopOfStack, htPortTaskCode_t pxCode, void *pvParameters)
 {
 	pxTopOfStack = (StackType_t *)((uintptr_t)pxTopOfStack & ~(uintptr_t)0x7U);

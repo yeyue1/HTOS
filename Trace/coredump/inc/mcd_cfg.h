@@ -21,14 +21,20 @@
 #ifdef __RTTHREAD__
 #define MCD_OS_RTTHREAD 1
 #include <rtthread.h>
+#elif defined(MCD_OS_HTOS)
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include "htconfig.h"
+#include "htPort.h"
 #else
 #define MCD_OS_BAREMETAL 1
 #include <stdbool.h>
 #include <stdint.h>
-
 #endif
 
-#define MCD_ALIGN(x, y) (((x - 1) / y + 1) * y)
+#define MCD_ALIGN(x, y) ((((x) == 0U) ? 0U : ((((x) - 1U) / (y) + 1U) * (y))))
 
 /*
  * ===============================================================
@@ -54,6 +60,15 @@
   ulog_flush()
 #define mcd_print(...) ulog_raw(__VA_ARGS__)
 #endif /* RT_USING_ULOG */
+#elif defined(MCD_OS_HTOS)
+void mcd_htos_printf(const char *fmt, ...);
+void mcd_htos_write(const char *buf, size_t len);
+#define mcd_print(...) mcd_htos_printf(__VA_ARGS__)
+#define mcd_println(...)                                                       \
+  do {                                                                         \
+    mcd_htos_printf(__VA_ARGS__);                                              \
+    mcd_htos_printf("\r\n");                                                   \
+  } while (0)
 #else
 /* Bare metal - use standard printf or define custom */
 #include <stdio.h>
@@ -74,6 +89,11 @@
 #define mcd_free(ptr) rt_free(ptr)
 #define mcd_memset(ptr, val, size) rt_memset(ptr, val, size)
 #define mcd_memcpy(dst, src, size) rt_memcpy(dst, src, size)
+#elif defined(MCD_OS_HTOS)
+#define mcd_malloc(size) ((void)(size), NULL)
+#define mcd_free(ptr) ((void)(ptr))
+#define mcd_memset(ptr, val, size) memset((ptr), (val), (size))
+#define mcd_memcpy(dst, src, size) memcpy((dst), (src), (size))
 #else
 /* Standard C library */
 #include <stdlib.h>
@@ -94,11 +114,19 @@
 typedef rt_base_t mcd_irq_state_t;
 #define mcd_irq_disable() rt_hw_interrupt_disable()
 #define mcd_irq_enable(state) rt_hw_interrupt_enable(state)
+#elif defined(MCD_OS_HTOS)
+typedef uint32_t mcd_irq_state_t;
+#define mcd_irq_disable() htPortEnterAtomicRaw()
+#define mcd_irq_enable(state) htPortExitAtomicRaw(state)
 #else
 /* Bare metal - define as needed for specific platform */
 typedef uint32_t mcd_irq_state_t;
-#define mcd_irq_disable() __disable_irq();
-#define mcd_irq_enable(state) __enable_irq()
+#define mcd_irq_disable() (__disable_irq(), 0U)
+#define mcd_irq_enable(state)                                                  \
+  do {                                                                         \
+    (void)(state);                                                             \
+    __enable_irq();                                                            \
+  } while (0)
 #endif
 
 /*
@@ -111,7 +139,7 @@ typedef uint32_t mcd_irq_state_t;
 #define MCD_CMD_EXPORT(cmd, desc) MSH_CMD_EXPORT(cmd, desc)
 #else
 /* Other OS or bare metal */
-#define MCD_CMD_EXPORT(cmd, desc) /* No command export */
+#define MCD_CMD_EXPORT(cmd, desc) typedef int mcd_cmd_unused_##cmd /* No command export */
 #endif
 
 /*
@@ -139,6 +167,14 @@ typedef uint32_t mcd_irq_state_t;
 
 #ifdef MCD_OS_RTTHREAD
 #define mcd_assert(expr) RT_ASSERT(expr)
+#elif defined(MCD_OS_HTOS)
+void htos_assert_hook(const char *file, int line, const char *expr);
+#define mcd_assert(expr)                                                       \
+  do {                                                                         \
+    if (!(expr)) {                                                             \
+      htos_assert_hook(__FILE__, __LINE__, #expr);                             \
+    }                                                                          \
+  } while (0)
 #else
 #include <assert.h>
 #define mcd_assert(expr) assert(expr)

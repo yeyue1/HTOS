@@ -56,6 +56,26 @@
 #endif
 
 /**
+ * Tickless Idle 低功耗开关：
+ *   0 = 关闭（空闲任务忙等或由 configUSE_IDLE_WFI 决定是否执行 __WFI）；
+ *   1 = 启用内置 Cortex-M SysTick 动态抑制节拍低功耗模式；
+ *   2 = 用户自行实现 htPortSuppressTicksAndSleep()。
+ */
+#ifndef configUSE_TICKLESS_IDLE
+#define configUSE_TICKLESS_IDLE 0
+#endif
+
+/** 进入 Tickless 睡眠所需的最小预期空闲节拍数（必须 >= 2）。 */
+#ifndef configEXPECTED_IDLE_TIME_BEFORE_SLEEP
+#define configEXPECTED_IDLE_TIME_BEFORE_SLEEP 2U
+#endif
+
+/** 1 = 非 Tickless 模式下在空闲任务中执行轻量化 __WFI() 等待中断降功耗。 */
+#ifndef configUSE_IDLE_WFI
+#define configUSE_IDLE_WFI 0
+#endif
+
+/**
  * 1 = Cortex-M 临界区采用 BASEPRI 分级屏蔽：仅屏蔽逻辑优先级 >= configMAX_SYSCALL_INTERRUPT_PRIORITY
  * 的中断，高于该阈值（数值更小，如 0..4）的硬实时外设中断永不被内核屏蔽（零抖动）。
  * 0 = 退回 PRIMASK 全局关中断。
@@ -292,6 +312,11 @@
 /* 公平分享与最早死期策略初始化时需遍历全局任务总表 pxAllocatedTasksList。 */
 #if ((configUSE_SCHED_POLICY_FAIR_SHARE == 1) || (configUSE_SCHED_POLICY_EDF == 1)) && (configUSE_TRACE_FACILITY == 0)
 #error "Fair-share and EDF scheduling policies require configUSE_TRACE_FACILITY"
+#endif
+
+/* Tickless Idle 预期最小休眠门槛至少为 2 个 tick。 */
+#if (configUSE_TICKLESS_IDLE != 0) && (configEXPECTED_IDLE_TIME_BEFORE_SLEEP < 2U)
+#error "configEXPECTED_IDLE_TIME_BEFORE_SLEEP must be at least 2 when configUSE_TICKLESS_IDLE != 0"
 #endif
 
 #endif /* HT_CONFIG_H */

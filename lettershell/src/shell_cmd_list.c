@@ -13,6 +13,8 @@
 
 #if SHELL_USING_CMD_EXPORT != 1
 
+#include "shell_port.h"
+
 extern int shellSetVar(char *name, int value);
 extern void shellUp(Shell *shell);
 extern void shellDown(Shell *shell);
@@ -32,7 +34,13 @@ extern void shellClear(void);
 extern int shellExecute(int argc, char *argv[]);
 #endif
 
-SHELL_AGENCY_FUNC(shellRun, shellGetCurrent(), (const char *)p1);
+SHELL_AGENCY_FUNC(shellRun, shellGetCurrent(), (const char *)(intptr_t)p1);
+
+static int prv_shell_help_wrap(int argc, char *argv[])
+{
+    shellHelp(argc, argv);
+    return 0;
+}
 
 
 /**
@@ -73,7 +81,7 @@ const ShellCommand shellCommandList[] =
                    0x0D0A0000, shellEnter, enter),
 #endif
     SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
-                   help, shellHelp, show command info\r\nhelp [cmd]),
+                   help, prv_shell_help_wrap, show command info\r\nhelp [cmd]),
     SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_FUNC)|SHELL_CMD_DISABLE_RETURN,
                    users, shellUsers, list all user),
     SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_FUNC)|SHELL_CMD_DISABLE_RETURN,
@@ -89,6 +97,20 @@ const ShellCommand shellCommandList[] =
 #if SHELL_EXEC_UNDEF_FUNC == 1
     SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
                    exec, shellExecute, execute function undefined),
+#endif
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   sysinfo, shellSysInfoCmd, show HTOS system info),
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   ps, shellPsCmd, list tasks and stack watermarks),
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   lat, shellLatCmd, show latency histogram snapshot),
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   sched, shellSchedCmd, query or switch scheduler policy),
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   led, shellLedCmd, set board LED state [0|1]),
+#if defined(MCD_OS_HTOS) && (MCD_OS_HTOS == 1)
+    SHELL_CMD_ITEM(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN)|SHELL_CMD_DISABLE_RETURN,
+                   coredump, shellCoredumpCmd, dump ELF coredump over serial),
 #endif
 };
 

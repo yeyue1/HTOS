@@ -23,6 +23,7 @@
  * @return int Always returns -1 to indicate fault condition
  */
 #ifdef PKG_USING_MCOREDUMP_ARCH_ARMV7M
+void armv7m_hard_fault_set_callee_regs(const uint32_t regs[8]);
 int armv7m_hard_fault_exception_hook(void *context);
 
 /**

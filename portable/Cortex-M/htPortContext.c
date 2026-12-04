@@ -229,6 +229,7 @@ __attribute__((naked, used, noinline)) void PendSV_Handler(void)
 }
 
 /* 可选的架构钩子，由 Trace/coredump 集成方提供实现，这里是弱声明。 */
+extern void armv7m_hard_fault_set_callee_regs(const uint32_t regs[8]) __attribute__((weak));
 extern int armv7m_hard_fault_exception_hook(void *context) __attribute__((weak));
 
 #ifndef SCB_CFSR_NOCP_Msk
@@ -271,7 +272,7 @@ __attribute__((weak)) void htFaultReport(const htFaultFrame_t *pxFrame)
  *          结尾是死循环，因此现场只能原样交给 htFaultReport() 输出，
  *          不能在这里做延时、调度或任何内存申请。
  */
-void HardFault_Handler_C(uint32_t *fault_args)
+void HardFault_Handler_C(uint32_t *fault_args, const uint32_t *callee_regs)
 {
 	__disable_irq();
 	if (fault_args == NULL) {
@@ -308,25 +309,28 @@ void HardFault_Handler_C(uint32_t *fault_args)
 		xFrame.ulFaultFlags |= HT_FAULT_FLAG_UNDEFINSTR;
 	}
 
+	htFaultReport(&xFrame);
+
+	if ((armv7m_hard_fault_set_callee_regs != NULL) && (callee_regs != NULL)) {
+		armv7m_hard_fault_set_callee_regs(callee_regs);
+	}
 	if (armv7m_hard_fault_exception_hook != NULL) {
 		(void)armv7m_hard_fault_exception_hook(fault_args);
 	}
-
-	htFaultReport(&xFrame);
 
 	for (;;) {
 	}
 }
 
 /**
- * @brief 依据 EXC_RETURN 选择 MSP 或 PSP，再尾调用 C 报告函数。
+ * @brief 依据 EXC_RETURN 选择 MSP 或 PSP，压入被调用者保存寄存器后再跳入 C 报告函数。
  *
  * tst lr,#4 检测 EXC_RETURN 第 2 位：为 1 表示异常发生在 Thread 模式，
  * 现场在 PSP 上，取 psp；为 0 表示发生在 Handler 模式，现场在 MSP 上，取 msp。
- * 取到的栈帧放进 r0，然后 ldr r1,=HardFault_Handler_C 并 bx r1 直接跳过去，
- * 这样 C 函数看到的第一个参数就是正确的栈帧指针。
+ * 随后 push {r4-r11} 把进入异常时刻的 R4-R11 压到 MSP 上并把栈顶指针放进 r1，
+ * 使 HardFault_Handler_C(fault_args, callee_regs) 能同时拿到完整 R0-R11 现场。
  *
- * @note 用 naked 属性，避免编译器在本函数里压栈而破坏 r0 的传参。
+ * @note 用 naked 属性，避免编译器在本函数里压栈而破坏 r0/r1 的传参。
  */
 __attribute__((naked, used, noinline)) void HardFault_Handler(void)
 {
@@ -336,6 +340,133 @@ __attribute__((naked, used, noinline)) void HardFault_Handler(void)
 				   "ite eq\n"
 				   "mrseq r0, msp\n"
 				   "mrsne r0, psp\n"
-				   "ldr r1, =HardFault_Handler_C\n"
-				   "bx r1\n");
+				   "push {r4-r11}\n"
+				   "mov r1, sp\n"
+				   "ldr r2, =HardFault_Handler_C\n"
+				   "bx r2\n");
 }
+
+#if (configUSE_TICKLESS_IDLE == 1)
+#ifndef HT_PORT_TICKLESS_COMPENSATION_CYCLES
+#define HT_PORT_TICKLESS_COMPENSATION_CYCLES 45UL
+#endif
+
+/**
+ * @brief 抑制 SysTick 并进入 Cortex-M3 WFI 低功耗休眠，醒来后精确补偿系统节拍与相位。
+ */
+void htPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
+{
+	const uint32_t ulCountsPerTick = (uint32_t)(configCPU_CLOCK_HZ / configTICK_RATE_HZ);
+	const uint32_t ulMaxSuppressedTicks = (ulCountsPerTick > 0UL) ? (0x00FFFFFFUL / ulCountsPerTick) : 1UL;
+	uint32_t ulCompensation = (uint32_t)HT_PORT_TICKLESS_COMPENSATION_CYCLES;
+	TickType_t xModifiableIdleTime;
+	uint32_t ulReloadValue;
+	uint32_t ulCtrl;
+	uint32_t ulCompletedTicks;
+	uint32_t ulNextLoad;
+
+	if ((ulCountsPerTick == 0UL) || (xExpectedIdleTime < (TickType_t)configEXPECTED_IDLE_TIME_BEFORE_SLEEP)) {
+		return;
+	}
+
+	if (xExpectedIdleTime > (TickType_t)ulMaxSuppressedTicks) {
+		xExpectedIdleTime = (TickType_t)ulMaxSuppressedTicks;
+	}
+	if (ulCompensation >= ulCountsPerTick) {
+		ulCompensation = ulCountsPerTick / 2UL;
+	}
+
+	/* 暂停 SysTick（保持 TICKINT 与时钟源，仅清 ENABLE 位）。 */
+	SysTick->CTRL &= ~SysTick_CTRL_ENABLE_Msk;
+
+	ulReloadValue = SysTick->VAL + (ulCountsPerTick * ((uint32_t)xExpectedIdleTime - 1UL));
+	if (ulReloadValue > ulCompensation) {
+		ulReloadValue -= ulCompensation;
+	}
+
+	/* Cortex-M3 上 PRIMASK=1 时 __WFI() 仍可被使能的 NVIC 中断唤醒，ISR 延迟到 __enable_irq() 后执行。 */
+	__disable_irq();
+	__DSB();
+	__ISB();
+
+	if (htTaskConfirmSleepModeStatus() == HT_SLEEP_ABORT) {
+		SysTick->LOAD = (ulCountsPerTick - 1UL);
+		SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
+		__enable_irq();
+		return;
+	}
+
+	xModifiableIdleTime = xExpectedIdleTime;
+	htPreSleepProcessing(&xModifiableIdleTime);
+	if (xModifiableIdleTime == 0U) {
+		SysTick->LOAD = (ulCountsPerTick - 1UL);
+		SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
+		__enable_irq();
+		return;
+	}
+	if (xModifiableIdleTime < xExpectedIdleTime) {
+		xExpectedIdleTime = xModifiableIdleTime;
+		ulReloadValue = SysTick->VAL + (ulCountsPerTick * ((uint32_t)xExpectedIdleTime - 1UL));
+		if (ulReloadValue > ulCompensation) {
+			ulReloadValue -= ulCompensation;
+		}
+	}
+
+	if (ulReloadValue > 0x00FFFFFFUL) {
+		ulReloadValue = 0x00FFFFFFUL;
+	}
+	SysTick->LOAD = ulReloadValue;
+	SysTick->VAL = 0UL;
+	SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
+
+	__DSB();
+	__WFI();
+	__ISB();
+
+	/* 仍在 PRIMASK=1 下停表并读取 CTRL，避免退出瞬间跨 tick 造成竞态。 */
+	ulCtrl = SysTick->CTRL;
+	SysTick->CTRL = ulCtrl & ~SysTick_CTRL_ENABLE_Msk;
+
+	if ((ulCtrl & SysTick_CTRL_COUNTFLAG_Msk) != 0UL) {
+		/* 睡满由 SysTick 归零唤醒：清除挂起的 SysTick 中断防止退出临界后重复累加。 */
+		SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+		ulCompletedTicks = (uint32_t)xExpectedIdleTime;
+		ulNextLoad = (ulCountsPerTick > 1UL) ? (ulCountsPerTick - 1UL) : 1UL;
+	} else {
+		/* 被外设中断提前唤醒：按完整睡眠时间扣除剩余计数值折算整 tick 与当前余量。 */
+		const uint32_t ulTotalWindow = (uint32_t)xExpectedIdleTime * ulCountsPerTick;
+		uint32_t ulCurrentVal = SysTick->VAL;
+		uint32_t ulCompletedDecrements;
+
+		if (ulCurrentVal > ulReloadValue) {
+			ulCurrentVal = ulReloadValue;
+		}
+		ulCompletedDecrements = (ulTotalWindow > ulCurrentVal) ? (ulTotalWindow - ulCurrentVal) : 0UL;
+		ulCompletedTicks = ulCompletedDecrements / ulCountsPerTick;
+		if (ulCompletedTicks >= (uint32_t)xExpectedIdleTime) {
+			ulCompletedTicks = (uint32_t)xExpectedIdleTime - 1U;
+		}
+		ulNextLoad = ((ulCompletedTicks + 1UL) * ulCountsPerTick) - ulCompletedDecrements;
+		if (ulNextLoad == 0UL) {
+			ulNextLoad = 1UL;
+		} else if (ulNextLoad > ulCountsPerTick) {
+			ulNextLoad = ulCountsPerTick - 1UL;
+		}
+	}
+
+	/* 先让 VAL 锁存残留重装值 ulNextLoad，再把 LOAD 恢复成正常 1 tick 周期。 */
+	SysTick->LOAD = ulNextLoad;
+	SysTick->VAL = 0UL;
+	SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
+	for (uint32_t i = 0U; (i < 8U) && (SysTick->VAL == 0UL); i++) {
+	}
+	SysTick->LOAD = (ulCountsPerTick > 1UL) ? (ulCountsPerTick - 1UL) : 1UL;
+
+	htTaskStepTick((TickType_t)ulCompletedTicks);
+	htPostSleepProcessing((TickType_t)ulCompletedTicks);
+
+	__enable_irq();
+	__DSB();
+	__ISB();
+}
+#endif /* configUSE_TICKLESS_IDLE == 1 */

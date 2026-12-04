@@ -39,6 +39,9 @@ void htTaskCheckDelayedTasks(void);
 /** @brief 判断当前是否需要触发上下文切换（挂起态只登记 xYieldPending）。 */
 BaseType_t htSchedulerNeedsSwitch(void);
 
+/** @brief 查询调度器挂起期间是否记录了待补上下文切换（xYieldPending）。 */
+BaseType_t htSchedulerHasPendingYield(void);
+
 /** @brief 在 32 位 O(1) 就绪位图中标记指定优先级非空。 */
 void htSchedRecordReadyPriority(UBaseType_t uxPriority);
 

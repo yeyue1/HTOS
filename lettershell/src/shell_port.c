@@ -1,174 +1,350 @@
 /**
  * @file shell_port.c
- * @brief Letter Shell 移植层实现 for HTOS
+ * @brief Letter Shell 移植层实现 for HTOS（HAL-free、零堆、零 printf、事件驱动阻塞）。
  */
 
-#include "shell.h"
-#include "shell_cfg_user.h"
 #include "shell_port.h"
-#include "bsp_usart.h" // 包含串口相关定义
-#include "htos.h"
+#include "htconfig.h"
+#include "htlatency.h"
+#include "htmem.h"
+#include "htPort.h"
+#include "htschedpolicy.h"
 #include "httask.h"
-#include "usart.h" // 包含HAL相关定义
-#include "stm32f1xx.h"
-#include <stdio.h>
-#include <string.h>
+#include "htutils.h"
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-/* 基础类型定义 - 临时解决编译问题 */
-typedef int BaseType_t;
-typedef unsigned int UBaseType_t;
-typedef uint32_t TickType_t;
-typedef void *TaskHandle_t;
+#if defined(MCD_OS_HTOS) && (MCD_OS_HTOS == 1)
+#include "htosAdaptation.h"
+#endif
 
-/* Shell对象 */
-Shell shell;
-static char shellBuffer[512];
+#ifndef SHELL_PORT_LINE_BUF_BYTES
+#define SHELL_PORT_LINE_BUF_BYTES 256U
+#endif
 
-/* Shell接收相关变量 */
-static uint8_t shellRxProcessed = 0; // 已处理的字节数
+#ifndef SHELL_PORT_TASK_STACK_WORDS
+#define SHELL_PORT_TASK_STACK_WORDS 256U
+#endif
 
-/* 外部变量声明 */
-extern TickType_t xTickCount;
-extern htTCB_t *pxCurrentTCB;
-extern UBaseType_t uxCurrentNumberOfTasks;
-extern uint8_t aRxBuffer2[RXBUFFERSIZE]; // 串口2接收缓冲区
-extern uint8_t RX_len2; // 串口2接收长度
-extern UART_HandleTypeDef huart2; // 串口2句柄
+#ifndef SHELL_PORT_TASK_PRIORITY
+#define SHELL_PORT_TASK_PRIORITY HT_LOW_TASK
+#endif
 
-/**
- * @brief shell读字符函数
- * @param data 读取的字符缓冲区
- * @param len 缓冲区长度
- * @return 读取到的字符个数
- */
-signed short shellRead(char *data, unsigned short len)
+static Shell s_shell;
+static char s_shell_buffer[SHELL_PORT_LINE_BUF_BYTES];
+
+static TaskHandle_t s_shell_task = NULL;
+static htTCB_t s_shell_tcb;
+static StackType_t s_shell_stack[SHELL_PORT_TASK_STACK_WORDS];
+
+/* -------------------------------------------------------------------------- */
+/* 弱符号板级/宿主 I/O 桥接钩子                                               */
+/* -------------------------------------------------------------------------- */
+
+__attribute__((weak)) uint16_t htShellPortWrite(const char *data, uint16_t len)
 {
-	/* 如果没有数据直接返回0 */
-	if (RX_len2 == 0) {
+	(void)data;
+	return len;
+}
+
+__attribute__((weak)) uint16_t htShellPortRead(char *data, uint16_t len)
+{
+	(void)data;
+	(void)len;
+	return 0U;
+}
+
+__attribute__((weak)) void htShellPortLedSet(int state)
+{
+	(void)state;
+}
+
+/* -------------------------------------------------------------------------- */
+/* LetterShell 读写适配器                                                     */
+/* -------------------------------------------------------------------------- */
+
+static signed short prv_shell_read_adapter(char *data, unsigned short len)
+{
+	if ((data == NULL) || (len == 0U)) {
+		return 0;
+	}
+	return (signed short)htShellPortRead(data, (uint16_t)len);
+}
+
+static signed short prv_shell_write_adapter(char *data, unsigned short len)
+{
+	if ((data == NULL) || (len == 0U)) {
+		return 0;
+	}
+	return (signed short)htShellPortWrite(data, (uint16_t)len);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 零 printf 定点格式化辅助                                                   */
+/* -------------------------------------------------------------------------- */
+
+static void prv_out_buf(const char *text, size_t len)
+{
+	if ((text != NULL) && (len > 0U)) {
+		(void)htShellPortWrite(text, (uint16_t)len);
+	}
+}
+
+static void prv_out_str(const char *text)
+{
+	if (text != NULL) {
+		prv_out_buf(text, strlen(text));
+	}
+}
+
+static void prv_out_u32(uint32_t value)
+{
+	char digits[10];
+	size_t count = 0U;
+
+	do {
+		digits[count] = (char)('0' + (char)(value % 10U));
+		count++;
+		value /= 10U;
+	} while (value != 0U);
+
+	while (count > 0U) {
+		count--;
+		prv_out_buf(&digits[count], 1U);
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* 初始化、事件驱动任务与 RX 唤醒                                             */
+/* -------------------------------------------------------------------------- */
+
+static void prv_shell_task(void *argument)
+{
+	(void)argument;
+
+	for (;;) {
+		(void)shellPortPollOnce();
+		(void)htTaskNotifyTake(htTRUE, htBLOCKED_INDEFINITELY);
+	}
+}
+
+int shellPortInit(void)
+{
+	s_shell.write = prv_shell_write_adapter;
+	s_shell.read = prv_shell_read_adapter;
+	shellInit(&s_shell, s_shell_buffer, (unsigned short)sizeof(s_shell_buffer));
+	return 0;
+}
+
+int shellPortCreateTask(void)
+{
+	if (s_shell_task != NULL) {
 		return 0;
 	}
 
-	/* 可读字节数 */
-	uint16_t avail = RX_len2;
-	uint16_t toRead = (avail > len) ? len : avail;
-
-	/* 复制数据 */
-	for (uint16_t i = 0; i < toRead; i++) {
-		data[i] = (char)aRxBuffer2[i];
-	}
-
-	/* 标记数据已被读取；由你的 bsp/usart 在空闲中断中填充 RX_len2，因此这里清零表示已消费 */
-	RX_len2 = 0;
-
-	/* 如果使用 DMA，需要在 bsp_usart 中确保重新启动接收（通常在 IDLE 回调里已处理） */
-
-	return (signed short)toRead;
+	s_shell_task = htTaskCreateStatic(prv_shell_task, "shell", (uint16_t)SHELL_PORT_TASK_STACK_WORDS, NULL,
+			(UBaseType_t)SHELL_PORT_TASK_PRIORITY, s_shell_stack, &s_shell_tcb);
+	return (s_shell_task != NULL) ? 0 : -1;
 }
 
-/**
- * @brief shell写字符函数
- * @param data 要写入的字符缓冲区
- * @param len 要写入的字符个数
- * @return 写入的字符个数
- */
-signed short shellWrite(char *data, unsigned short len)
+void shellPortNotifyRxFromISR(void)
 {
-	if (&huart2 != NULL) {
-		RS485_Send;
-		HAL_Delay(1); // 10ms延时
-		/* 阻塞发送，超时时间可根据波特率调整 */
-		HAL_UART_Transmit(&huart2, (uint8_t *)data, len, len * 10 + 100);
-			RS485_Receive;
-	}
-	return (signed short)len;
-}
+	BaseType_t xHigherPriorityTaskWoken = htFALSE;
 
-/**
- * @brief shell任务函数
- * @param argument 参数
- */
-void shellTask(void *argument)
-{
-	(void)argument;
-	char data;
-	/* 无限循环 */
-	for (;;) {
-		// 读取一个字符，如果有则处理
-		if (shell.read(&data, 1) == 1) {
-			shellHandler(&shell, data);
-		}
-		htTaskDelay(10); // 10ms延时
+	if (s_shell_task != NULL) {
+		(void)htTaskNotifyGiveFromISR(s_shell_task, &xHigherPriorityTaskWoken);
+		htPortYieldFromISR(xHigherPriorityTaskWoken);
 	}
 }
 
-/**
- * @brief shell初始化
- */
-void shellPortInit(void)
+uint32_t shellPortPollOnce(void)
 {
-	/* shell初始化 */
-	shell.write = shellWrite;
-	shell.read = shellRead;
+	char ch;
+	uint32_t processed = 0U;
 
-	shellInit(&shell, shellBuffer, sizeof(shellBuffer));
-
-	/* 创建shell任务 */
-	TaskHandle_t shellTaskHandle;
-	shellTaskHandle = htOSTaskCreate("Shell", shellTask, NULL, 4096, HT_HIGH_TASK);
-
-	/* 显示欢迎信息 */
-	printf("\r\n========================================\r\n");
-	printf("      Welcome to HTOS Letter Shell     \r\n");
-	printf("========================================\r\n");
-	printf("Build: %s %s\r\n", __DATE__, __TIME__);
-	printf("Type 'help' for available commands\r\n");
-	printf("\r\n");
-}
-
-/* 测试命令实现 */
-int shellTestCmd(int argc, char *argv[])
-{
-	printf("Hello Letter Shell on HTOS!\r\n");
-	printf("Arguments: %d\r\n", argc);
-	for (int i = 0; i < argc; i++) {
-		printf("  [%d]: %s\r\n", i, argv[i]);
+	while (htShellPortRead(&ch, 1U) == 1U) {
+		shellHandler(&s_shell, ch);
+		processed++;
 	}
-	return 0;
+	return processed;
 }
 
-/* 系统信息命令 */
-int shellSystemInfo(int argc, char *argv[])
+Shell *shellPortGetInstance(void)
+{
+	return &s_shell;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 内置 HTOS 诊断命令                                                         */
+/* -------------------------------------------------------------------------- */
+
+int shellSysInfoCmd(int argc, char *argv[])
 {
 	(void)argc;
 	(void)argv;
-	printf("=== HTOS System Information ===\r\n");
-	printf("System Tick: %lu\r\n", (unsigned long)xTickCount);
-	printf("Current Task: %s\r\n", pxCurrentTCB ? pxCurrentTCB->pcTaskName : "Unknown");
-	printf("Task Count: %lu\r\n", (unsigned long)uxCurrentNumberOfTasks);
 
-	// 显示内存信息（如果有实现的话）
-	printf("Memory Status: Available\r\n");
+	const htTCB_t *cur = (const htTCB_t *)htTaskGetCurrentTaskHandle();
+	const htSchedPolicy_t *policy = htSchedGetPolicy();
+
+	prv_out_str("=== HTOS System Info ===\r\n");
+	prv_out_str("tick=");
+	prv_out_u32((uint32_t)xTickCount);
+	prv_out_str(" tasks=");
+	prv_out_u32((uint32_t)uxCurrentNumberOfTasks);
+	prv_out_str(" cur=");
+	prv_out_str((cur != NULL) ? cur->pcTaskName : "none");
+	prv_out_str(" policy=");
+	prv_out_str((policy != NULL && policy->pcName != NULL) ? policy->pcName : "unknown");
+	prv_out_str("\r\n");
+
+	prv_out_str("cpu=");
+	prv_out_u32(htGetCPUUsage());
+	prv_out_str("% idle=");
+	prv_out_u32(htGetIdleRunTimePercent());
+	prv_out_str("% heap_free=");
+	prv_out_u32((uint32_t)htGetFreeHeapSize());
+	prv_out_str(" heap_min=");
+	prv_out_u32((uint32_t)htGetMinimumEverFreeHeapSize());
+	prv_out_str("\r\n");
+
+#if (configUSE_TICKLESS_IDLE != 0)
+	prv_out_str("tickless sleeps=");
+	prv_out_u32(htTicklessGetSleepCount());
+	prv_out_str(" suppressed_ticks=");
+	prv_out_u32(htTicklessGetSuppressedTicks());
+	prv_out_str("\r\n");
+#endif
 
 	return 0;
 }
 
-/* LED控制命令 */
-int shellLedControl(int state)
+int shellPsCmd(int argc, char *argv[])
 {
-	if (state) {
-		printf("LED ON (GPIO PC13 LOW)\r\n");
-		// HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); // 点亮LED
-	} else {
-		printf("LED OFF (GPIO PC13 HIGH)\r\n");
-		// HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); // 熄灭LED
-	}
+	(void)argc;
+	(void)argv;
+
+#if (configUSE_STATS_FORMATTING_FUNCTIONS == 1)
+	char buf[224];
+	const size_t used = htTaskList(buf, sizeof(buf));
+	prv_out_buf(buf, used);
+#else
+	const htTCB_t *cur = (const htTCB_t *)htTaskGetCurrentTaskHandle();
+	prv_out_str("htTaskList disabled (configUSE_STATS_FORMATTING_FUNCTIONS=0); cur=");
+	prv_out_str((cur != NULL) ? cur->pcTaskName : "none");
+	prv_out_str(" tasks=");
+	prv_out_u32((uint32_t)uxCurrentNumberOfTasks);
+	prv_out_str("\r\n");
+#endif
 	return 0;
 }
 
-/* 导出命令 */
-SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), test, shellTestCmd, test command);
-SHELL_EXPORT_CMD(
-		SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), sysinfo, shellSystemInfo, show system info);
-SHELL_EXPORT_CMD(
-		SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_FUNC), led, shellLedControl, led control\r\nled[0 | 1]);
+int shellLatCmd(int argc, char *argv[])
+{
+	(void)argc;
+	(void)argv;
+
+#if (configUSE_LATENCY_STATS == 1)
+	htLatencySnapshot_t snap;
+	htLatencyGetSnapshot(&snap);
+
+	const uint32_t crit_avg =
+			(snap.ulCriticalCount > 0U)
+					? htLatencyCyclesToUs((uint32_t)(snap.ullCriticalTotalCycles / snap.ulCriticalCount))
+					: 0U;
+	const uint32_t tick_avg =
+			(snap.ulTickCount > 0U) ? htLatencyCyclesToUs((uint32_t)(snap.ullTickTotalCycles / snap.ulTickCount)) : 0U;
+
+	prv_out_str("[lat] crit_max=");
+	prv_out_u32(htLatencyCyclesToUs(snap.ulCriticalMaxCycles));
+	prv_out_str("us avg=");
+	prv_out_u32(crit_avg);
+	prv_out_str("us n=");
+	prv_out_u32(snap.ulCriticalCount);
+	prv_out_str(" over64=");
+	prv_out_u32(snap.aulCriticalBuckets[HT_LATENCY_BUCKET_COUNT - 1U]);
+	prv_out_str(" tick_max=");
+	prv_out_u32(htLatencyCyclesToUs(snap.ulTickMaxCycles));
+	prv_out_str("us avg=");
+	prv_out_u32(tick_avg);
+	prv_out_str("us\r\n");
+#else
+	prv_out_str("Latency stats disabled (configUSE_LATENCY_STATS=0)\r\n");
+#endif
+	return 0;
+}
+
+int shellSchedCmd(int argc, char *argv[])
+{
+	if (argc < 2) {
+		const htSchedPolicy_t *policy = htSchedGetPolicy();
+		prv_out_str("policy=");
+		prv_out_str((policy != NULL && policy->pcName != NULL) ? policy->pcName : "unknown");
+		prv_out_str("\r\n");
+		return 0;
+	}
+
+	const char *arg = argv[1];
+	const htSchedPolicy_t *target = NULL;
+	if (strcmp(arg, "fp") == 0) {
+		target = &htSchedPolicyFixedPriority;
+	}
+#if (configUSE_SCHED_POLICY_FAIR_SHARE == 1)
+	else if (strcmp(arg, "fs") == 0) {
+		target = &htSchedPolicyFairShare;
+	}
+#endif
+#if (configUSE_SCHED_POLICY_EDF == 1)
+	else if (strcmp(arg, "edf") == 0) {
+		target = &htSchedPolicyEdf;
+	}
+#endif
+
+	if ((target != NULL) && (htSchedSetPolicy(target) == htPASS)) {
+		prv_out_str("sched -> ");
+		prv_out_str(target->pcName);
+		prv_out_str("\r\n");
+		return 0;
+	}
+
+	prv_out_str("Usage: sched [fp");
+#if (configUSE_SCHED_POLICY_FAIR_SHARE == 1)
+	prv_out_str("|fs");
+#endif
+#if (configUSE_SCHED_POLICY_EDF == 1)
+	prv_out_str("|edf");
+#endif
+	prv_out_str("]\r\n");
+	return -1;
+}
+
+int shellLedCmd(int argc, char *argv[])
+{
+	if (argc < 2) {
+		prv_out_str("Usage: led [0|1]\r\n");
+		return -1;
+	}
+
+	if (strcmp(argv[1], "1") == 0) {
+		htShellPortLedSet(1);
+		prv_out_str("LED ON\r\n");
+		return 0;
+	}
+	if (strcmp(argv[1], "0") == 0) {
+		htShellPortLedSet(0);
+		prv_out_str("LED OFF\r\n");
+		return 0;
+	}
+
+	prv_out_str("Usage: led [0|1]\r\n");
+	return -1;
+}
+
+#if defined(MCD_OS_HTOS) && (MCD_OS_HTOS == 1)
+int shellCoredumpCmd(int argc, char *argv[])
+{
+	(void)argc;
+	(void)argv;
+	return mcd_dump_serial();
+}
+#endif
