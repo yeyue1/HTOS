@@ -953,6 +953,38 @@ static void test_runtime_create_yields_and_64bit_counter_no_wrap(void)
 }
 #endif
 
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+static void test_priority_set_preserves_inherited_priority_while_holding_mutex(void)
+{
+	static uint32_t dummy_mutex;
+	reset_test_state();
+	htTCB_t current;
+	htTCB_t worker;
+	initialise_task(&current, "current", 1U);
+	initialise_task(&worker, "worker", 2U);
+	pxCurrentTCB = &current;
+
+	/* 模拟 worker 持有互斥量并处于继承优先级 6 */
+	worker.uxPriority = 6U;
+	htListRemove(&(worker.xStateListItem));
+	htListInsertEnd(&(pxReadyTasksLists[6]), &(worker.xStateListItem));
+	worker.pxHeldMutexList = (struct htQueueDefinition *)&dummy_mutex;
+
+	/* 降优先级到 1：只修改 uxBasePriority，当前生效优先级 6 及就绪桶保持不变 */
+	htTaskPrioritySet(&worker, 1U);
+	TEST_ASSERT_EQUAL(1U, worker.uxBasePriority);
+	TEST_ASSERT_EQUAL(6U, worker.uxPriority);
+	TEST_ASSERT(worker.xStateListItem.pxContainer == &pxReadyTasksLists[6]);
+
+	/* 升优先级到 7（高于继承优先级 6）：同步提升 uxBasePriority 与 uxPriority 并迁桶 */
+	htTaskPrioritySet(&worker, 7U);
+	TEST_ASSERT_EQUAL(7U, worker.uxBasePriority);
+	TEST_ASSERT_EQUAL(7U, worker.uxPriority);
+	TEST_ASSERT(worker.xStateListItem.pxContainer == &pxReadyTasksLists[7]);
+	TEST_ASSERT_EQUAL(0U, critical_nesting);
+}
+#endif
+
 int main(void)
 {
 	UnityBegin("test_task.c");
@@ -982,6 +1014,9 @@ int main(void)
 	RUN_TEST(test_task_list_writes_one_line_per_task);
 	RUN_TEST(test_task_list_truncates_without_overflow);
 	RUN_TEST(test_runtime_create_yields_and_64bit_counter_no_wrap);
+#endif
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+	RUN_TEST(test_priority_set_preserves_inherited_priority_while_holding_mutex);
 #endif
 	return UnityEnd();
 }

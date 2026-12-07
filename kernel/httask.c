@@ -661,7 +661,18 @@ void htTaskPrioritySet(TaskHandle_t xTask, UBaseType_t uxNewPriority)
 	BaseType_t xYieldRequired = htFALSE;
 	htEnterCritical();
 	const UBaseType_t uxOldPriority = pxTCB->uxPriority;
-	if (uxOldPriority != uxNewPriority) {
+	pxTCB->uxBasePriority = (uint8_t)uxNewPriority;
+
+	/* 若任务正因持有互斥量而被优先级继承抬高，降基优先级时不得立刻拉低当前运行优先级，
+	   只记录到 uxBasePriority，待外层互斥量解锁重算时再回退。 */
+	UBaseType_t uxEffectiveNewPriority = uxNewPriority;
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+	if ((pxTCB->pxHeldMutexList != NULL) && (uxNewPriority < uxOldPriority)) {
+		uxEffectiveNewPriority = uxOldPriority;
+	}
+#endif
+
+	if (uxOldPriority != uxEffectiveNewPriority) {
 		if (pxTCB->uxTaskState == HT_TASK_READY || pxTCB->uxTaskState == HT_TASK_RUNNING) {
 			htListRemove(&(pxTCB->xStateListItem));
 			htSchedClearReadyPriorityIfEmpty(uxOldPriority);
@@ -673,27 +684,26 @@ void htTaskPrioritySet(TaskHandle_t xTask, UBaseType_t uxNewPriority)
 			htListRemove(&(pxTCB->xEventListItem));
 		}
 
-		/* 更新优先级与基优先级，并同步链表项的值。 */
-		pxTCB->uxPriority = (uint8_t)uxNewPriority;
-		pxTCB->uxBasePriority = (uint8_t)uxNewPriority;
+		/* 更新当前生效优先级，并同步链表项的值。 */
+		pxTCB->uxPriority = (uint8_t)uxEffectiveNewPriority;
 #if (configUSE_TRACE_FACILITY == 1)
-		htListSetItemValue(&(pxTCB->xAllListItem), configMAX_PRIORITIES - uxNewPriority);
+		htListSetItemValue(&(pxTCB->xAllListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
 #endif
-		htListSetItemValue(&(pxTCB->xEventListItem), configMAX_PRIORITIES - uxNewPriority);
+		htListSetItemValue(&(pxTCB->xEventListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
 
 		if (pxTCB->uxTaskState == HT_TASK_READY || pxTCB->uxTaskState == HT_TASK_RUNNING) {
-			htListSetItemValue(&(pxTCB->xStateListItem), configMAX_PRIORITIES - uxNewPriority);
-			htListInsertEnd(&(pxReadyTasksLists[uxNewPriority]), &(pxTCB->xStateListItem));
-			htSchedRecordReadyPriority(uxNewPriority);
+			htListSetItemValue(&(pxTCB->xStateListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
+			htListInsertEnd(&(pxReadyTasksLists[uxEffectiveNewPriority]), &(pxTCB->xStateListItem));
+			htSchedRecordReadyPriority(uxEffectiveNewPriority);
 		}
 		if (pxEventList != NULL) {
 			htListInsert(pxEventList, &(pxTCB->xEventListItem));
 		}
 
 		/* 降低了当前任务优先级，或有更高优先级任务变为就绪，都需要切换。 */
-		if (pxCurrentTCB != NULL && ((pxTCB == pxCurrentTCB && uxNewPriority < uxOldPriority) ||
+		if (pxCurrentTCB != NULL && ((pxTCB == pxCurrentTCB && uxEffectiveNewPriority < uxOldPriority) ||
 											(pxTCB != pxCurrentTCB && pxTCB->uxTaskState == HT_TASK_READY &&
-													uxNewPriority > pxCurrentTCB->uxPriority))) {
+													uxEffectiveNewPriority > pxCurrentTCB->uxPriority))) {
 			xYieldRequired = htTRUE;
 		}
 	}

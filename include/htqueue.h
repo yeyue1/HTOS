@@ -22,14 +22,14 @@ typedef struct htQueuePointers {
 	int8_t *pcReadFrom; /**< 指向下一个待读取位置 */
 } htQueuePointers_t;
 
-#if (configUSE_RECURSIVE_MUTEXES == 1)
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 /**
- * @brief 递归互斥量的持有者信息，直接内嵌于控制块 union 中。
+ * @brief 互斥量（含普通与递归）的持有者与嵌套链表信息，直接内嵌于控制块 union 中。
  */
 typedef struct htMutexHolder {
 	htTCB_t *xTaskHandle; /**< 当前持有该互斥量的任务 */
-	UBaseType_t uxRecursiveCallCount; /**< 递归获取次数，归零才真正释放 */
-	UBaseType_t uxOriginalPriority; /**< 未被继承时的原始优先级 */
+	UBaseType_t uxRecursiveCallCount; /**< 持有计数（普通互斥量恒为 1，递归互斥量归零才释放） */
+	struct htQueueDefinition *pxNextHeldMutex; /**< 同一持有者持有的下一把互斥量 */
 } htMutexHolder_t;
 #endif
 
@@ -38,7 +38,7 @@ typedef struct htMutexHolder {
  *
  * 数据队列与信号量共用同一套结构，靠 uxItemSize 区分：
  * - uxItemSize > 0：使用 u.xQueue 的读写指针搬运数据；
- * - uxItemSize == 0：直接用 uxMessagesWaiting 记录信号量计数，递归互斥量使用 u.xMutex。
+ * - uxItemSize == 0：直接用 uxMessagesWaiting 记录信号量计数，互斥量使用 u.xMutex。
  */
 typedef struct htQueueDefinition {
 	int8_t *pcHead; /**< 指向队列存储区起始位置 */
@@ -46,8 +46,8 @@ typedef struct htQueueDefinition {
 
 	union {
 		htQueuePointers_t xQueue; /**< 队列特有的读写指针 */
-#if (configUSE_RECURSIVE_MUTEXES == 1)
-		htMutexHolder_t xMutex; /**< 递归互斥量内嵌的持有者与继承状态 */
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+		htMutexHolder_t xMutex; /**< 互斥量内嵌的持有者与嵌套继承链 */
 #endif
 	} u;
 
@@ -217,6 +217,16 @@ QueueSetMemberHandle_t htQueueSelectFromSetFromISR(QueueSetHandle_t xQueueSet);
 BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait);
 
 /**
+ * @brief 将消息插入队列头部（插队 / 紧急消息优先投递），队列满时可阻塞等待。
+ *
+ * @param[in] xQueue 队列句柄。
+ * @param[in] pvItemToQueue 待发送数据的指针。
+ * @param[in] xTicksToWait 队列满时最长阻塞的 tick 数。
+ * @return htPASS(0) 表示成功，htFAIL(-1) 表示超时或参数非法。
+ */
+BaseType_t htQueueSendToFront(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait);
+
+/**
  * @brief 中断上下文里向队列发送一个数据项，不阻塞。
  *
  * @param[in] xQueue 队列句柄。
@@ -226,6 +236,12 @@ BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType
  * @note 调用本函数前应先将其置为 htFALSE，返回后据其值决定是否触发一次切换。
  */
 BaseType_t htQueueSendFromISR(QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken);
+
+/**
+ * @brief 中断上下文里向队列头部插队发送一个数据项，不阻塞。
+ */
+BaseType_t htQueueSendToFrontFromISR(
+		QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken);
 
 /* ------------------------------------------------------------------ */
 /* 队列接收                                                             */
@@ -280,6 +296,11 @@ UBaseType_t htQueueSpacesAvailable(QueueHandle_t xQueue);
  */
 BaseType_t htQueueOverwrite(QueueHandle_t xQueue, const void *pvItemToQueue);
 /**
+ * @brief 中断上下文覆盖写入，仅适用于深度为 1 的数据队列。
+ */
+BaseType_t htQueueOverwriteFromISR(
+		QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken);
+/**
  * @brief 把队列恢复到刚创建时的空状态。
  *
  * @param[in] xQueue 队列句柄。
@@ -297,5 +318,9 @@ BaseType_t htQueueReset(QueueHandle_t xQueue);
  * @note 数据仍留在队列里，仍会被后续的 htQueueReceive() 取走。
  */
 BaseType_t htQueuePeek(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait);
+/**
+ * @brief 中断上下文查看队首数据但不出队，不阻塞。
+ */
+BaseType_t htQueuePeekFromISR(QueueHandle_t xQueue, void *pvBuffer);
 
 #endif /* HT_QUEUE_H */

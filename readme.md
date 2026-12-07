@@ -21,30 +21,43 @@ HTOS 是一个面向 ARM Cortex-M3 的轻量级学习型 RTOS 内核。它提供
 
 ### 队列与同步
 
-- FIFO 队列：发送、接收、查看、重置和删除。
+- FIFO / 优先插队队列：发送、`htQueueSendToFront()`、`htQueueReceive()`、查看（含 `htQueuePeekFromISR()`）、重置和删除。
 - 任务上下文支持 0 tick、有限超时和永久等待；有限等待接入调度器延时链表。
-- ISR 发送/接收接口可返回是否唤醒更高优先级任务。
+- ISR 发送/接收/插队/覆盖写接口可返回是否唤醒更高优先级任务（`htQueueSendFromISR()`、`htQueueSendToFrontFromISR()`、`htQueueOverwriteFromISR()`、`htQueueReceiveFromISR()`）。
 - `htQueueSpacesAvailable()` 查询剩余容量。
-- `htQueueOverwrite()` 用于长度为 1 的数据队列，保留最新值，适合传感器快照和状态发布。
-- `htQueueCreateStatic()` 支持调用方提供队列控制块与数据区；二值/计数信号量和普通互斥令牌也可静态创建。
-- 队列集（`configUSE_QUEUE_SETS`）：把多个队列/信号量聚成一个集合，一次等待其中任意一个有数据。
-- 二值信号量、计数信号量和有上限的二值互斥令牌。
-- 递归互斥量跟踪持有者和递归深度，并对发生阻塞的高优先级任务执行优先级继承。
+- `htQueueOverwrite()` 与 `htQueueOverwriteFromISR()` 用于长度为 1 的数据队列，保留最新值，适合传感器快照和状态发布。
+- `htQueueCreateStatic()` 支持调用方提供队列控制块与数据区；二值/计数信号量和普通/递归互斥量也可静态创建。
+- 队列集（`configUSE_QUEUE_SETS`）：把多个队列/信号量聚成一个集合，一次等待其中任意一个有数据，见下文“队列集”一节（互斥量禁止加入队列集，避免破坏优先级继承链）。
+- 二值信号量、计数信号量；普通互斥量与递归互斥量均跟踪持有者、拒绝非持有者释放，并支持**多把互斥量嵌套持有与乱序释放时的完整优先级继承/回退链**（以及继承期降基优先级保护）。
+- 单生产者-单消费者（SPSC）流缓冲区与变长消息缓冲区（`configUSE_STREAM_BUFFERS` / `include/htstreambuf.h`）：支持触发水位批量唤醒、`size_t` 帧头边界保护、静态分配与 `FromISR` 接口。
 
 ### 内存与诊断
 
-- 12 KiB 默认 TLSF 堆，按目标指针宽度对齐。
+- 12 KiB 默认 TLSF 堆，按 8 字节 AAPCS 边界对齐，并将空闲链表指针叠加于空闲载荷区；利用硬件 `CLZ` / `RBIT` 实现 O(1) 尺寸类定位。
 - 分配大小溢出检查、非法指针防护、重复释放防护和相邻空闲块合并。
 - 释放前校验块的**物理前驱一致性**：`prev_phys_block` 必须满足 `prev + size(prev) == block`（或该块本身就是池内首块）。落在堆内的野指针（任务栈、数据缓冲区里的随机字节）几乎不可能满足该不变式，因此在进入空闲链表之前就被拒绝，不会把仍在使用的内存当作空闲块发出去。
-- `htGetFreeHeapSize()` 和 `htGetMinimumEverFreeHeapSize()` 用于堆使用量观测。
+- `htGetFreeHeapSize()` 和 `htGetMinimumEverFreeHeapSize()` 用于堆使用量观测；同时提供定长内存块池（`configUSE_BLOCK_POOL` / `include/htpool.h`），O(1) 零碎片确定性分配。
+- 固定容量任务心跳监督见 `include/htwatchdog.h`：注册任务后，各任务在有意义的进度点调用 `htWatchdogHeartbeat()`；监控任务仅在 `htWatchdogCheck()` 返回健康时刷新板级 IWDG。首轮检查只建立基线，空注册或任一任务漏报都不健康；删除被监控任务前必须先注销。该机制检查协作式进度，不保证任务结果正确。
 - 新建任务栈使用 `0xA5A5A5A5` 涂色，`htGetTaskStackHighWaterMark()` 返回历史最小剩余栈，单位为 word。
-- 可选 MCoreDump 和 Letter Shell 目录保留在 `Trace/` 和 `lettershell/`。
+- 已修复并可选接入 **MCoreDump**（`Trace/coredump/`，通过 `-DHTOS_USE_COREDUMP=ON` 开启，支持 HardFault 现场 `R0-R12/SP/LR/PC/xPSR` 与多任务栈 ELF CoreDump 输出）与 **LetterShell**（`lettershell/`，通过 `-DHTOS_USE_SHELL=ON` 开启，静态命令表零堆零 `printf`，事件驱动唤醒并内置 `sysinfo` / `ps` / `lat` / `sched` / `led` / `coredump` 命令）。
+- 内核与移植层自身**不调用 `printf`**：诊断文字走 `htTrace()`、诊断数值走 `htTraceValue()`
+  （`include/httrace.h`），硬 fault 现场走 `htFaultReport()`（`portable/Cortex-M/htPort.h`）。
+  三者都是弱符号且自带空默认实现，应用层给出同名强符号即可接管输出；本工程的 `app/main.c`
+  就是这么做的，统一写 RS485 控制台。因此固件不再链接 newlib 的格式化输出机制。
+- 硬 fault 钩子拿到的是一份现场快照（8 个硬件压栈寄存器 + `SCB` 的 `CFSR`/`HFSR`/`DFSR`/`AFSR`/`BFAR`/`MMFAR`
+  + 解码出的原因标志），开启 mCoreDump 时还会通过 `push {r4-r11}` 补齐全部核心寄存器生成完整 ELF CoreDump。
 
 ### 临界区与中断
 
-- 临界区用 PRIMASK 全屏蔽实现（不是 BASEPRI 分级屏蔽），`uxCriticalNesting` 记录嵌套深度，归零时才恢复中断。
-- `htEnterCritical()` **先关中断、再递增嵌套计数**。反序会留下一个可抢占窗口：计数已加、PRIMASK 仍为 0 时若被 SysTick 抢占，换出的上下文会多带一层嵌套，返回后 `htExitCritical()` 只能把计数减到 1，永远走不到恢复中断的分支，PRIMASK 永久置位而系统**静默死锁**（不触发任何 fault）。
-- 因此临界区必须短小，且不得在临界区内调用可能阻塞的 API。
+- 默认启用 Cortex-M **BASEPRI 分级中断屏蔽**（`configUSE_BASEPRI_CRITICAL = 1`，阈值 `configMAX_SYSCALL_INTERRUPT_PRIORITY = 5`）：仅屏蔽逻辑优先级 `>= 5` 的受管中断（含 `PendSV`、`SysTick`、`USART3` 等），高于阈值（数值 `0..4`）的硬实时外设中断在内核临界区内依然保持零延迟响应；置 `0` 时可退回 `PRIMASK` 全局关中断。
+- `uxCriticalNesting` 记录嵌套深度，归零时才恢复 `BASEPRI` / `PRIMASK`。
+- `htEnterCritical()` **先屏蔽中断、再递增嵌套计数**。反序会留下一个可抢占窗口：计数已加、屏蔽尚未生效时若被 SysTick 抢占，换出的上下文会多带一层嵌套，返回后 `htExitCritical()` 只能把计数减到 1，永远走不到恢复中断的分支，系统**静默死锁**（不触发任何 fault）。
+- 因此临界区必须短小，且不得在临界区内调用可能阻塞的 API，优先级高于阈值的非受管中断不得调用 `*FromISR` 接口。
+
+### 低功耗（Tickless Idle）
+
+- 支持 `configUSE_TICKLESS_IDLE`（CMake 选项 `-DHTOS_USE_TICKLESS_IDLE=ON`）：当空闲任务就绪且预计空闲时间达到 `configEXPECTED_IDLE_TIME_BEFORE_SLEEP`（默认 2 tick）时，在关中断临界窗口内动态拉长 SysTick 重装值并执行 `__WFI()` 睡眠；醒来后区分 `COUNTFLAG` 睡满唤醒与外设中断（如串口接收）提前唤醒，精确补偿 `xTickCount`、HAL `uwTick`、运行时间统计与 32 位回绕延时链表。
+- 非 Tickless 模式下也支持通过 `configUSE_IDLE_WFI = 1` 在空闲任务中执行轻量化 `__WFI()` 降功耗。
 
 ### 实时性仪表
 
@@ -68,66 +81,80 @@ uint32_t ulTickUs = htLatencyCyclesToUs(snapshot.ulTickMaxCycles);
 /* snapshot.ulCriticalCaller 可交给 addr2line 反解 */
 ```
 
-实板实测（STM32F103C8T6，72 MHz，Debug `-O0` 构建，25 s 抓包）：临界区峰值 3 µs（`0x08000e22`
-反过来解到 `htWatchdogCheck()`，即 8 条表项扫描）、均值 2 µs、25 s 内约 423 万次调用、溢出桶为 0；
-SysTick 峰值 23 µs、均值 18 µs（`-O0` 下偏大，Release 会明显下降）。
+实板实测（STM32F103C8T6，72 MHz，Debug `-O0` 构建，25 s 抓包）：
 
-精度交叉验证：在启动后人为制造恰好 2 ms 的关中断自旋，仪表读出 `crit max=2000us`，并且
-`caller` 解回的正是制造自旋的那一行，溢出桶同时从 0 变成 1。
+| 指标 | 读数 |
+|------|------|
+| 临界区峰值 | 3 µs（`0x08000e22` → `htWatchdogCheck()`，8 条表项扫描） |
+| 临界区均值 | 2 µs，25 s 内约 423 万次调用，溢出桶为 0 |
+| SysTick 峰值 | 23 µs |
+| SysTick 均值 | 18 µs（`-O0` 下偏大；Release 构建会明显下降） |
 
-启用与代价：编译时定义 `-DconfigUSE_LATENCY_STATS=1`（默认 0）。关闭态埋点宏展开为 `((void)0)`，
-**不产生任何代码与数据**；打开态约 +756 字节 Flash、+72 字节 RAM。桶边界由 `configCPU_CLOCK_HZ`
-（默认 72000000，同样是 `#ifndef` 可覆盖项）换算，改主频时必须同步该宏，否则 µs 读数失真。
+精度校验做过一次反向验证：在 `main()` 启动后人为制造恰好 2 ms 的关中断自旋，仪表读出
+`crit max=2000us caller=0x0800185d`，`addr2line` 把该地址解回 `main()` 中制造自旋的那一行，
+溢出桶同时从 0 变成 1。读数与调用点都对得上，说明周期差换算和峰值/调用点配对没有错位。
 
-限制：只覆盖内核显式临界区和 tick 处理，不测中断响应延迟与 ISR 时长；只给桶计数而非逐次分布；
-`DWT->CYCCNT` 在调试器暂停时不会停表，调试读数的绝对值仅作参考。
+启用与代价：
 
-## 任务心跳监督
+- 构建层 `-DHTOS_LATENCY_STATS=ON`（CMake 选项 `HTOS_LATENCY_STATS`），默认关闭。
+- 关闭时四个埋点宏展开成 `((void)0)`，代码与数据**零增量**（text 11632 / data 28 / bss 5808）。
+- 打开时 text 12388 / data 28 / bss 5880，即 **+756 字节 Flash、+72 字节 RAM**。
+- 桶边界由 `configCPU_CLOCK_HZ`（默认 72000000）换算，改主频时必须同步该宏，否则 µs 读数失真。
 
-内核提供一张**固定容量**的注册表，把“某个任务不再推进”变成可判定的信号，配合 MCU 自带的
-独立看门狗即可在任务失速时复位。内核只做内存操作，不碰任何看门狗寄存器——复位源留在板级。
-
-- `htWatchdogRegister(task)` / `htWatchdogUnregister(task)` 增删被监督任务，容量由
-  `configWATCHDOG_MAX_TASKS`（默认 8）给出，**不申请堆**；重复注册、容量耗尽、注销未注册
-  任务都返回 `htFAIL`。删除任务前必须先注销。
-- `htWatchdogHeartbeat()` 由任务在**有意义的进度点**调用，只认当前任务；未注册任务调用返回 `htFAIL`。
-- `htWatchdogCheck()` 由监控任务周期调用：首次调用只建立基线并返回 `htFALSE`，其后要求
-  **每个**注册任务的计数都前进才返回 `htTRUE`；漏报时不推进快照，因此持续漏报会一直不健康。
-  注册表为空也返回 `htFALSE`。
-- `htWatchdogReset()` 清空注册表，供初始化和测试使用。
-
-典型用法是一个高优先级任务当监工，**它自己不注册、也不给自己报心跳**——否则它可以用自己的
-执行替自己续命，监督便失去意义：
-
-```c
-static void MonitorTask(void *argument)
-{
-	(void)argument;
-	for (;;) {
-		if (htWatchdogCheck() == htTRUE) {
-			feed_watchdog();   /* 由使用方按目标 MCU 实现，如 HAL_IWDG_Refresh() */
-		}
-		htTaskDelay(pdMS_TO_TICKS(500U));
-	}
-}
-```
-
-> 注意：该机制只检查“任务还在推进”，不检查推进结果是否正确；也不覆盖中断服务程序卡死
-> （SysTick 停摆时心跳同样会停，因而仍会被复位）。
+限制：只覆盖内核显式临界区和 tick 处理，不测中断响应延迟与 ISR 时长；不测单次抖动的分布
+只给桶计数；`DWT->CYCCNT` 在调试器暂停时不会停表，调试读数的绝对值仅作参考。
 
 ## 配置开关
 
-`include/htconfig.h` 中的宏并非全部生效。当前**已实现**：`configUSE_PREEMPTION`、
-`configUSE_TIME_SLICING`、`configMAX_PRIORITIES`、`configTOTAL_HEAP_SIZE`、
-`configMINIMAL_STACK_SIZE`、`configUSE_TASK_NOTIFICATIONS`、
-`configUSE_RECURSIVE_MUTEXES`、`configUSE_QUEUE_SETS`、`configSUPPORT_STATIC_ALLOCATION`、
-`configUSE_IDLE_HOOK`、`configCHECK_FOR_STACK_OVERFLOW`、`configUSE_SCHED_POLICY_FAIR_SHARE`、
-`configUSE_SCHED_POLICY_EDF`、`configUSE_LATENCY_STATS`（后三个默认 0，可在构建层用 `-D` 打开；关闭时
-不编译任何相关代码）。`configCPU_CLOCK_HZ`（默认 72000000）同样是 `#ifndef` 数值开关。
+`include/htconfig.h` 中的配置宏均已真正门控对应实现：包含 `configUSE_PREEMPTION`、
+`configUSE_TIME_SLICING`、`configUSE_BASEPRI_CRITICAL`、`configMAX_SYSCALL_INTERRUPT_PRIORITY`、
+`configUSE_TICKLESS_IDLE`、`configEXPECTED_IDLE_TIME_BEFORE_SLEEP`、`configUSE_IDLE_WFI`、
+`configMAX_PRIORITIES`、`configTOTAL_HEAP_SIZE`、`configMINIMAL_STACK_SIZE`、
+`configUSE_MUTEXES`、`configUSE_RECURSIVE_MUTEXES`、`configUSE_COUNTING_SEMAPHORES`、
+`configUSE_TASK_NOTIFICATIONS`、`configUSE_QUEUE_SETS`、`configUSE_TIMERS`、
+`configUSE_EVENT_GROUPS`、`configUSE_BLOCK_POOL`、`configUSE_STREAM_BUFFERS`、`configSUPPORT_STATIC_ALLOCATION`、
+`configUSE_TRACE_FACILITY`、`configUSE_IDLE_HOOK`、`configCHECK_FOR_STACK_OVERFLOW`、
+`configUSE_TICK_HOOK`、`configUSE_MALLOC_FAILED_HOOK`、`configGENERATE_RUN_TIME_STATS`、
+`configUSE_STATS_FORMATTING_FUNCTIONS`、`configUSE_SCHED_POLICY_FAIR_SHARE`、
+`configUSE_SCHED_POLICY_EDF`、`configUSE_LATENCY_STATS`。
+`configCPU_CLOCK_HZ`（默认 72000000）用于将 DWT 与 SysTick 周期换算为微秒和滴答。
 
-**尚未实现**的开关会在编译期直接 `#error` 中止，而不是静默忽略：
-`configGENERATE_RUN_TIME_STATS`、`configUSE_STATS_FORMATTING_FUNCTIONS`、`configUSE_TICK_HOOK`、
-`configUSE_MALLOC_FAILED_HOOK`。
+两个常用钩子都是**弱符号**，不提供同名强符号也能编译通过，默认实现什么也不做：
+
+- `htTickHook()`：每毫秒在 SysTick 内部调用一次，此时中断屏蔽，因此必须短小、
+  不得调用任何可能阻塞的 API。
+- `htMallocFailedHook(size_t)`：`htPortMalloc()` 因空间不足返回 NULL 时调用一次。
+  纯静态配置（`configTOTAL_HEAP_SIZE` 为 0）下每次分配都必然失败，钩子同样会触发，
+  正好暴露"以为有堆其实没有"的误用。
+
+头文件末尾包含编译期配置审计：例如 `configUSE_STATS_FORMATTING_FUNCTIONS`、公平分享/EDF 策略及 mCoreDump 均要求 `configUSE_TRACE_FACILITY == 1`，`configUSE_RECURSIVE_MUTEXES == 1` 要求 `configUSE_MUTEXES == 1`，`configEXPECTED_IDLE_TIME_BEFORE_SLEEP` 在开启 Tickless 时必须 `>= 2`，避免错配静默失效。
+
+### 任务表 htTaskList()
+
+`configUSE_STATS_FORMATTING_FUNCTIONS` 为 1 时提供 `size_t htTaskList(char *pcWriteBuffer, size_t uxBufferSize)`，
+把全部任务的名称、状态、优先级、栈高水位与 CPU 占比拼成一张文本表：
+
+```c
+char line[200];
+size_t used = htTaskList(line, sizeof(line));
+board_console_write(line, (uint32_t)used);
+```
+
+实板抓包（三个任务）输出如下：
+
+```text
+name     s prio stk rt%
+blink    r 1 110 3%
+logger   r 2 175 0%
+```
+
+列含义：`s` 是状态字母（`R` 运行、`r` 就绪、`B` 阻塞、`S` 挂起、`?` 无效），`prio` 是
+当前优先级，`stk` 是栈高水位的**剩余字**数，`rt%` 是该任务占用的 CPU 百分比（自启动以来
+的平均值，需要 `configGENERATE_RUN_TIME_STATS` 为 1，否则恒为 0）。
+
+拼接过程不用 `printf`、不申请堆，缓冲区写满即截断，末尾永远保留 `'\0'`；遍历期间关闭中断，
+因此只适合调试输出，不要放在高频路径上。固件侧用 `-DHTOS_STATS_FORMATTING=ON` 打开
+（代价约 696 字节 Flash、RAM 零增量——表缓冲放在调用者栈上）；库默认关闭，关闭时整块代码被裁掉。
 
 ### 可插拔调度策略
 
@@ -198,21 +225,80 @@ tick 记账只多一次 32 位加法，抢占判断仍是 O(同档任务数)。
 “其中任意一个有数据”，不必逐个轮询：
 
 ```c
-QueueSetHandle_t set = htQueueSetCreate(4U);
-(void)htQueueAddToSet(queue_a, set);
-(void)htQueueAddToSet(queue_b, set);
+static uint8_t set_storage[4 * sizeof(QueueSetMemberHandle_t)];
+static uint8_t queue_storage[2 * sizeof(uint32_t)];
+static htQUEUE_t set_buffer;
+static htQUEUE_t queue_buffer;
 
+QueueSetHandle_t set = htQueueSetCreateStatic(4U, set_storage, &set_buffer);
+QueueHandle_t queue = htQueueCreateStatic(2U, sizeof(uint32_t), queue_storage, &queue_buffer);
+(void)htQueueAddToSet(queue, set);
+
+uint32_t value = 0;
 QueueSetMemberHandle_t member = htQueueSelectFromSet(set, htTimeToTicks(100U));
-if (member == queue_a) {
-	(void)htQueueReceive(queue_a, &value, 0U);   /* 集合只报告谁有数据，数据仍在成员里 */
+if (member == queue) {
+	(void)htQueueReceive(queue, &value, 0U);   /* 数据仍在成员里，集合只报告“谁有” */
 }
 ```
 
+语义（完整契约写在 `include/htqueue.h` 的接口注释里）：
+
+- 集合本身就是一个队列，元素是成员句柄；`htQueueSelectFromSet()` 只取句柄，**不搬数据**。
 - 成员每成功入队一项就往集合投一个令牌；从成员取数据不产生令牌。
 - 集合容量必须不小于各成员容量之和；满了就丢令牌（ISR 路径不能阻塞），容量不足表现为漏唤醒。
-- 成员加入集合前必须为空；已加入的成员不能再加入第二个集合，集合也不能作为成员。
-- 成员未摘除前、集合还有成员时都不允许删除（静默拒绝，句柄继续有效）。
-- `htQueueSetCreateStatic()` 供纯静态配置使用，代价与普通队列相同。
+- 成员加入集合前必须为空，否则其中的旧数据不产生令牌；已加入的成员不能再加入第二个集合。
+- 成员未从集合摘除前不允许删除，集合还有成员时也不允许删除（两者都静默拒绝，句柄继续有效）。
+- 二值/计数信号量也可以作为成员（它们本质上是队列）；`htQueueSelectFromSetFromISR()` 供 ISR 使用。
+
+关闭该开关时，相关 API 与每个队列上的三个集合字段（12 字节）一起消失。固件默认没有队列，
+因此默认开启不增加任何 RAM 与 Flash；实测使用时的代价是**约 1320 字节 Flash**，RAM 只取决于
+调用方自建的集合与成员对象，内核不额外分配。
+
+## 任务心跳监督与硬件看门狗
+
+任务卡死不会自己报错：优先级最高的任务一旦在某个循环里原地打转，其它任务连 tick 都拿不到。
+本工程用一层很薄的协作式心跳监督把这种失速暴露给 STM32F103 的独立看门狗（IWDG）：
+
+- 内核侧（`include/htwatchdog.h`、`kernel/htwatchdog.c`）只有一张固定容量的注册表，容量由
+  `configWATCHDOG_MAX_TASKS`（默认 8）给出，**不申请任何堆**。
+- `htWatchdogRegister(task)` 注册需要被监督的任务，`htWatchdogUnregister(task)` 注销
+  （删除任务前必须先注销）；重复注册、容量耗尽、注销未注册的任务都返回 `htFAIL`。
+- `htWatchdogHeartbeat()` 由任务在**有意义的进度点**调用，只认当前任务；未被注册的任务调用返回 `htFAIL`。
+- `htWatchdogCheck()` 由监控任务周期调用：首次调用只建立基线并返回 `htFALSE`，其后要求
+  **每个** 已注册任务的计数都前进才返回 `htTRUE`；有任务漏报时不推进快照，因此持续漏报会一直不健康。
+  注册表为空也返回 `htFALSE`。
+- `htWatchdogReset()` 清空注册表，供内核初始化和主机测试使用。
+
+板级复位源留在 `board/`：`board_watchdog_init()` 用 `IWDG_PRESCALER_256` + `Reload = 0x0FFF`
+启动看门狗（LSI 名义 40 kHz 下约 26.2 s，实际窗口随 LSI 偏差伸缩），`board_watchdog_refresh()`
+喂一次狗。内核不碰任何寄存器，因此换 MCU 时只需换这两个函数。
+
+应用侧的接法就是让一个高优先级任务当监工，**它自己不注册、也不给自己报心跳**——
+否则它可以用自己的执行替自己续命，监督便失去意义：
+
+```c
+static void prv_monitor_task(void *param)
+{
+	(void)param;
+	for (;;) {
+		if (htWatchdogCheck() == htTRUE) {
+			board_watchdog_refresh();   /* 只有全体心跳前进才喂狗 */
+		}
+		htTaskDelay(APP_MS_TO_TICKS(500U));
+	}
+}
+```
+
+本工程的 `app/main.c` 就是这个结构：`blink`（低优先级）和 `logger`（普通优先级）各在
+循环末尾报一次心跳，`watchdog` 任务以高优先级每 500 ms 检查一次。整块监督的代价是
+**约 772 字节 Flash、752 字节 RAM**（RAM 是注册表 + 一个 512 字节栈的静态任务）。
+
+验证方式不止“跑起来没复位”：把 `logger` 的心跳停掉后，监控任务连续 30 余次检查都不健康，
+不再喂狗，板子在约 26 s 后被 IWDG 复位；读 `RCC_CSR` 的 `IWDGRSTF` 位可以确认复位源就是看门狗。
+反过来，正常固件连续运行 90 s 以上（远超一个看门狗周期）`IWDGRSTF` 保持为 0。
+
+> 注意：这只检查“任务还在推进”，不检查推进的结果对不对；也不覆盖中断服务程序卡死
+> （SysTick 停摆时心跳同样会停，因而仍会被复位）。
 
 ## 快速上手
 
@@ -320,9 +406,15 @@ QueueHandle_t samples = htQueueCreateStatic(
 		4U, sizeof(uint32_t), sample_queue_storage, &sample_queue_buffer);
 ```
 
+本工程的 `app/main.c` 即用这套接口创建 `blink` 与 `logger` 两个任务：栈和 `htTCB_t` 都是文件级静态对象，运行期不再向堆申请任何任务存储。仅把创建方式换成静态后，实板 30 s 日志里的堆余量就从动态版本的 10036 B 升到 11612 B，差值 1576 B 正好是两个 TCB 加栈；再按下一节把堆整块去掉，SRAM 才算真正收回来。
+
 ### 完全去掉堆（纯静态分配）
 
-把 `configTOTAL_HEAP_SIZE` 设为 `0`，整个 TLSF 池连同 12 KB 的 `g_tlsf_heap` 一起被裁掉（相对默认 12 KB 堆的生产固件：bss −12224 B、Flash −1464 B）；`htPortMalloc()` 恒返回 NULL，动态创建接口全部失败，只能用上面的静态接口。内核自己的空闲任务在该配置下改用编译期静态栈，因此系统仍可调度。实板验证：静态队列 + 两个静态任务连续运行 28 s，51/51 行完整上报，`bad=0`、`free_heap=0`。
+把 `configTOTAL_HEAP_SIZE` 设为 `0`，整个 TLSF 池连同 12 KB 的 `g_tlsf_heap` 一起被裁掉；`htPortMalloc()` 恒返回 NULL，动态创建接口全部失败，只能用上面的静态接口。内核自己的空闲任务在该配置下改用编译期静态栈，因此系统仍可调度。
+
+本仓库的固件构建**默认就是这套纯静态配置**，由 `CMakeLists.txt` 的缓存变量 `HTOS_HEAP_BYTES`（默认 `0`）通过 `-DconfigTOTAL_HEAP_SIZE=` 注入；`include/htconfig.h` 只给这一个宏加了 `#ifndef` 包裹，所以库默认仍是 12 KB，只有构建层显式覆盖时才变。想恢复带堆固件执行 `cmake -DHTOS_HEAP_BYTES=12288 ...` 即可。
+
+相对上一版全部动态创建的固件（text 11116 / bss 15736），纯静态构型的实测尺寸为 text 9424 / bss 5024，即 **Flash −1692 B、SRAM −10712 B**；把 `HTOS_HEAP_BYTES` 改回 12288 重建，尺寸回到 text 11132 / bss 17248，可见差异确实只来自那个池。实板验证：0 堆固件连续运行 30 s，71 行完整上报、`heap_free=0` 恒定、`tasks=3` 含空闲任务、无 fault。
 
 ## 主机测试
 
@@ -334,7 +426,7 @@ python tests/run_tests.py --build --cc clang
 python tests/run_tests.py --clean
 ```
 
-也可在 `tests/` 目录使用 `make test`。当前主机套件包含 4175 个断言，覆盖列表、TLSF 堆、队列/信号量、任务通知、静态对象、递归互斥量、有限超时、tick 回绕、任务状态转换、队列覆盖、栈高水位、栈溢出哨兵，以及分配器边界（最大块、完全耗尽、混合尺寸耗尽、对齐、荒谬尺寸、非法释放、伪造块头、碎片合并、随机 churn、峰值水位）。队列一侧还覆盖了 `*FromISR` 唤醒更高优先级等待者的返回值、重置与查看不改变数据、删除时动态存储被释放；链表一侧覆盖了带哨兵环的遍历辅助接口；通知一侧覆盖了置位/递增/禁止覆盖写等五种动作。
+也可在 `tests/` 目录使用 `make test`。主机回归包含 17 个测试套件，覆盖链表、TLSF 堆、定长块池、队列/信号量/队列集、流/消息缓冲区、软件定时器、事件标志组、任务通知、静态对象、嵌套多互斥量优先级继承、有限超时、tick 回绕、任务状态转换、可插拔调度策略（固定优先级/公平分享/EDF）、实时性延迟统计、MCoreDump ELF 生成、LetterShell CLI 以及 Tickless Idle。
 
 统一构建入口在 `codex_build.toml`：
 
@@ -350,7 +442,7 @@ python <embedded-build-check>/scripts/build_router.py build --config codex_build
 - Linux GCC：`-Wall -Wextra -Wpedantic -Werror`。
 - Linux Clang：AddressSanitizer + UndefinedBehaviorSanitizer。
 - Windows Clang：验证测试入口的跨平台性。
-- clang-format、clang-tidy 和 cppcheck：静态质量门禁。格式门禁覆盖 `include/`（含 `htos.h`）、`kernel/`、`portable/Cortex-M/` 和 `tests/`。
+- clang-format、clang-tidy 和 cppcheck：静态质量门禁。格式门禁覆盖 `include/`（含 `htos.h`）、`kernel/`、`portable/Cortex-M/`、`app/`、`board/` 和 `tests/`，第一方代码全部受管。
 - Cortex-M 边界语法编译：覆盖系统封装、任务、调度器和工具代码。
 
 `tests/stubs/` 中的 CMSIS 头文件只用于编译门禁，不模拟中断、寄存器或上下文切换。
@@ -391,22 +483,16 @@ HTOS/
 
 ## 已知限制与后续方向
 
-- 仓库没有提供完整的 STM32F1 HAL、启动文件、链接脚本和板级工程；CI 不能代替真实固件链接与上板测试。
+- `main` 分支保留纯净 HAL-free 内核与主机测试，`feat/f103-onboard-bringup` 分支包含完整 STM32F103C8T6 CMake/Ninja 工程、板级驱动与串口集成。
 - `portable/Cortex-M/htPortContext.c` 已改为 GCC/Thumb 内联汇编，可直接由 `arm-none-eabi-gcc` 构建；CMSIS 核心头文件通过 `HT_PORT_CORE_HEADER` 覆盖，SRAM 栈地址检查默认关闭，启用时用 `HT_PORT_VALIDATE_STACK`、`HT_PORT_SRAM_START` 和 `HT_PORT_SRAM_END` 按链接脚本配置。
-- 普通互斥量仍是有上限的二值令牌，不跟踪持有者；递归互斥量已覆盖单锁的持有者、递归深度、超时与优先级继承，但多把互斥量嵌套持有时的优先级回退尚未建模。
-- 静态分配目前覆盖任务、通用队列、二值/计数信号量和普通互斥令牌；递归互斥量仍通过动态创建接口构造。
-- 软件定时器与事件组尚未实现；任务心跳监督已在内核侧提供（见上文），硬件看门狗刷新需使用方实现。
-  软件定时器应在专用服务任务、命令队列和回调上下文约束明确后再加入。
-- `htGetCPUUsage()`、`htGetIdleRunTimePercent()` 和 `htGetRunTimeCounter()` 暂未接入硬件运行时计数器。
-- 栈高水位是涂色扫描的历史估计；`configCHECK_FOR_STACK_OVERFLOW` 只能发现写穿栈边界的溢出（只比较栈底 4 个字），栈内的越界写仍需调试器或静态分析；STM32F103 无 MPU/PSPLIM，不能用硬件做栈与内存隔离。
-- 已在 STM32F103C8T6（Cortex-M3，72 MHz，64 KB Flash / 20 KB SRAM）实板上完成三轮压测：
-  第一轮 60 秒混合负载（队列、互斥量与优先级继承、计数信号量、递归互斥量、任务通知、堆分配回收、
-  运行期建删任务），451 万次迭代、218 万次断言零失败；第二轮 180 秒覆盖 tick 回绕、
-  ISR 上下文 API、超时精度、挂起/恢复、`htTaskDelayUntil` 周期性与队列边界，在 1 kHz 定时器中断
-  持续抢占下 24 万次迭代、120 万次断言零失败，空闲堆恒定、`uxCriticalNesting» 归零；
-  第三轮 60 秒全 API 遍历，把 `include/» 下 102 个公开符号分成 11 组顺序自检，同时叠加 12 个并发
-  任务与 TIM2 100 Hz 中断里的全部 `*FromISR» 接口，163 万次断言零失败，任务建删 churn 期间堆占用
-  回到基线，`CFSR» / `HFSR» 全零。压测固件依赖板级工程，未随内核仓库发布。
+- 普通互斥量与递归互斥量均已实现完整持有者校验、跨锁嵌套持有及乱序释放时的优先级继承/回退链（`htTCB_t.pxHeldMutexList`）；当需要把“释放权交给另一任务”时，仍请使用二值信号量。
+- 静态分配已覆盖任务、通用队列、二值/计数信号量、普通/递归互斥量、流/消息缓冲区、软件定时器、事件标志组与固定块池。
+- 软件定时器（`include/httimer.h`）、24 位事件标志组（`include/hteventgroup.h`）与 SPSC 流/消息缓冲区（`include/htstreambuf.h`）均通过对应开关门控，关闭时零开销。
+- `configGENERATE_RUN_TIME_STATS` 为 1 时，`htGetCPUUsage()`、`htGetIdleRunTimePercent()` 和
+  `htGetRunTimeCounter()` 返回基于 `DWT->CYCCNT` 的实测值（百分比为自启动以来平均值，Tickless 休眠期间由 `htTaskStepTick()` 按等效周期补偿）。
+- 栈高水位是涂色扫描的历史估计；`configCHECK_FOR_STACK_OVERFLOW` 检查栈底 4 个字；STM32F103 无 MPU/PSPLIM，硬件级隔离需在具备 MPU 的 Cortex-M3/M4/M33 目标上扩展。
+- MCoreDump 默认写入当前 SRAM `.bss` 缓冲或串口输出（受只读链接脚本约束未使用 `.noinit` 持久段，需要跨复位持久化可在链接脚本放开后定义 `MCD_USE_NOINIT_SECTION=1`）。
+- 板级控制台支持轮询与中断异步 TX（`-DHTOS_ASYNC_CONSOLE=ON`）以及 RXNE 中断接收（`HTOS_USE_SHELL=ON` 自动开启）；大吞吐日志可进一步升级为 DMA 传输或 SEGGER RTT。
 
 ## License
 

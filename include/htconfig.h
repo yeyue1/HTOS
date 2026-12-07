@@ -265,6 +265,15 @@
 #define configUSE_BLOCK_POOL 0
 #endif
 
+/**
+ * 1 = 编入流缓冲区与消息缓冲区（htstreambuf.h / htstreambuf.c）：
+ * 单生产者-单消费者（SPSC）轻量变长字节流与变长消息原语。
+ * 默认关闭（0），关闭时零 RAM/Flash 开销。
+ */
+#ifndef configUSE_STREAM_BUFFERS
+#define configUSE_STREAM_BUFFERS 0
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 6. 调度策略                                                         */
 /* ------------------------------------------------------------------ */

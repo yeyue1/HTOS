@@ -19,10 +19,7 @@
 #include "httask.h"
 #include "htkernel_internal.h"
 
-#if (configUSE_RECURSIVE_MUTEXES == 1)
-
-/** 持有者 uxOriginalPriority 的哨兵值：表示该持有者当前没有被继承提升过优先级。 */
-#define htMUTEX_NO_INHERITED_PRIORITY UINT32_MAX
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 
 /**
  * @brief 把任务的优先级改成指定值，并同步修好它在就绪链表和事件链表中的位置。
@@ -59,95 +56,80 @@ static void prvMoveReadyTaskToPriority(htTCB_t *pxTask, UBaseType_t uxPriority)
 }
 
 /**
- * @brief 撤销一次优先级继承，把持有者恢复到被提升之前的优先级。
- *
- * @param[in,out] pxMutexHolder 队列中那条持有者记录（指针指向队列存储区）。
- *
- * 记录里的 uxOriginalPriority 为 htMUTEX_NO_INHERITED_PRIORITY 时说明从未被提升，
- * 直接返回；否则把任务优先级改回原值，并重新置回哨兵，保证重复调用是幂等的。
- *
- * @note 必须持临界区调用，且应只在递归计数归零、真正解锁时调用一次。
+ * @brief 将新取得的互斥量挂入持有者的 pxHeldMutexList（须在临界区内调用）。
  */
-static void prvRestoreMutexOwnerPriority(htMutexHolder_t *pxMutexHolder)
+static void prvPushHeldMutex(htTCB_t *pxOwner, htQUEUE_t *pxMutex)
 {
-	if (pxMutexHolder == NULL || pxMutexHolder->xTaskHandle == NULL ||
-			pxMutexHolder->uxOriginalPriority == htMUTEX_NO_INHERITED_PRIORITY) {
+	if (pxOwner == NULL || pxMutex == NULL) {
 		return;
 	}
-
-	prvMoveReadyTaskToPriority(pxMutexHolder->xTaskHandle, pxMutexHolder->uxOriginalPriority);
-	pxMutexHolder->uxOriginalPriority = htMUTEX_NO_INHERITED_PRIORITY;
+	pxMutex->u.xMutex.pxNextHeldMutex = pxOwner->pxHeldMutexList;
+	pxOwner->pxHeldMutexList = pxMutex;
 }
 
 /**
- * @brief 按优先级继承规则提升互斥量持有者的优先级。
- *
- * @param[in,out] pxMutexHolder 队列中那条持有者记录。
- *
- * 只有“当前任务优先级严格高于持有者”时才需要提升，否则直接返回。
- * 第一次提升时把持有者原来的优先级存进 uxOriginalPriority，再把它抬到与当前任务
- * 相同的优先级，让持有者尽快跑完临界区并释放锁，缩短高优先级任务的阻塞时间。
- *
- * @note 只在第一次提升时记录原优先级，因此多个任务叠加继承后也只回退一次
- *       就能回到初始值，不会被中间状态污染。
- * @note pxCurrentTCB 为 NULL（中断上下文）时直接返回：中断里不做优先级继承。
- * @note 必须持临界区调用。
+ * @brief 从持有者的 pxHeldMutexList 摘除指定互斥量（须在临界区内调用）。
  */
-static void prvInheritMutexOwnerPriority(htMutexHolder_t *pxMutexHolder)
+static void prvRemoveHeldMutex(htTCB_t *pxOwner, htQUEUE_t *pxMutex)
 {
-	if (pxMutexHolder == NULL || pxMutexHolder->xTaskHandle == NULL || pxCurrentTCB == NULL) {
+	if (pxOwner == NULL || pxMutex == NULL) {
 		return;
 	}
-	if (pxCurrentTCB->uxPriority <= pxMutexHolder->xTaskHandle->uxPriority) {
-		return;
-	}
-
-	if (pxMutexHolder->uxOriginalPriority == htMUTEX_NO_INHERITED_PRIORITY) {
-		pxMutexHolder->uxOriginalPriority = pxMutexHolder->xTaskHandle->uxPriority;
-	}
-	prvMoveReadyTaskToPriority(pxMutexHolder->xTaskHandle, pxCurrentTCB->uxPriority);
-}
-
-/**
- * @brief 递归互斥量超时退出前的收尾：按剩余最高优先级等待者重新计算或撤销优先级继承。
- *
- * @param[in,out] pxQueue 递归互斥量控制块，调用方已持有内核临界区。
- */
-static void prvDisinheritRecursiveMutexAfterTimeout(htQUEUE_t *pxQueue)
-{
-	htMutexHolder_t *pxHolder;
-	htListItem_t *pxHead;
-
-	if (pxQueue == NULL || pxQueue->ucQueueType != htQUEUE_TYPE_RECURSIVE_MUTEX) {
-		return;
-	}
-	pxHolder = &(pxQueue->u.xMutex);
-	if (pxHolder->xTaskHandle == NULL || pxHolder->uxOriginalPriority == htMUTEX_NO_INHERITED_PRIORITY) {
-		return;
-	}
-
-	pxHead = htListGetHead(&(pxQueue->xTasksWaitingToReceive));
-	if (pxHead == NULL) {
-		prvRestoreMutexOwnerPriority(pxHolder);
-		return;
-	}
-
-	/* 仍有其他等待者：将持有者降到 max(原始优先级, 剩余最高等待者优先级)。 */
-	htTCB_t *pxTopWaiter = (htTCB_t *)htListGetItemOwner(pxHead);
-	UBaseType_t uxTargetPriority = pxHolder->uxOriginalPriority;
-	if (pxTopWaiter != NULL && pxTopWaiter->uxPriority > uxTargetPriority) {
-		uxTargetPriority = pxTopWaiter->uxPriority;
-	}
-	if (pxHolder->xTaskHandle->uxPriority != uxTargetPriority) {
-		prvMoveReadyTaskToPriority(pxHolder->xTaskHandle, uxTargetPriority);
-	}
-	if (uxTargetPriority == pxHolder->uxOriginalPriority) {
-		pxHolder->uxOriginalPriority = htMUTEX_NO_INHERITED_PRIORITY;
+	htQUEUE_t **ppxCur = &(pxOwner->pxHeldMutexList);
+	while (*ppxCur != NULL) {
+		if (*ppxCur == pxMutex) {
+			*ppxCur = pxMutex->u.xMutex.pxNextHeldMutex;
+			pxMutex->u.xMutex.pxNextHeldMutex = NULL;
+			return;
+		}
+		ppxCur = &((*ppxCur)->u.xMutex.pxNextHeldMutex);
 	}
 }
 
 /**
- * @brief 从递归互斥量等待链表唤醒优先级最高的等待者（调用方需持有临界区）。
+ * @brief 按持有者基础优先级与全部剩余持锁的最高等待者重算并回退优先级（须在临界区内调用）。
+ */
+static void prvRecalculateMutexOwnerPriority(htTCB_t *pxOwner)
+{
+	if (pxOwner == NULL) {
+		return;
+	}
+
+	UBaseType_t uxTargetPriority = (UBaseType_t)pxOwner->uxBasePriority;
+	if (uxTargetPriority >= configMAX_PRIORITIES) {
+		uxTargetPriority = configMAX_PRIORITIES - 1U;
+	}
+
+	for (htQUEUE_t *pxCur = pxOwner->pxHeldMutexList; pxCur != NULL; pxCur = pxCur->u.xMutex.pxNextHeldMutex) {
+		htListItem_t *pxHead = htListGetHead(&(pxCur->xTasksWaitingToReceive));
+		if (pxHead != NULL) {
+			const htTCB_t *pxTopWaiter = (const htTCB_t *)htListGetItemOwner(pxHead);
+			if (pxTopWaiter != NULL && pxTopWaiter->uxPriority > uxTargetPriority) {
+				uxTargetPriority = pxTopWaiter->uxPriority;
+			}
+		}
+	}
+
+	if (pxOwner->uxPriority != uxTargetPriority) {
+		prvMoveReadyTaskToPriority(pxOwner, uxTargetPriority);
+	}
+}
+
+/**
+ * @brief 按优先级继承规则提升互斥量持有者的优先级（须在临界区内调用）。
+ */
+static void prvInheritMutexOwnerPriority(htTCB_t *pxOwner, UBaseType_t uxWaiterPriority)
+{
+	if (pxOwner == NULL || uxWaiterPriority >= configMAX_PRIORITIES) {
+		return;
+	}
+	if (uxWaiterPriority > pxOwner->uxPriority) {
+		prvMoveReadyTaskToPriority(pxOwner, uxWaiterPriority);
+	}
+}
+
+/**
+ * @brief 从互斥量等待链表唤醒优先级最高的等待者（调用方需持有临界区）。
  */
 static htTCB_t *prvUnblockMutexWaiter(htList_t *pxEventList)
 {
@@ -172,17 +154,17 @@ static htTCB_t *prvUnblockMutexWaiter(htList_t *pxEventList)
 }
 
 /**
- * @brief 初始化递归互斥量控制块的内嵌锁字段。
+ * @brief 初始化普通或递归互斥量控制块的内嵌锁字段。
  */
-static void prvInitRecursiveMutexFields(htQUEUE_t *pxQueue)
+static void prvInitMutexFields(htQUEUE_t *pxQueue, uint8_t ucQueueType)
 {
-	pxQueue->ucQueueType = htQUEUE_TYPE_RECURSIVE_MUTEX;
+	pxQueue->ucQueueType = ucQueueType;
 	pxQueue->uxMessagesWaiting = 1U;
 	pxQueue->u.xMutex.xTaskHandle = NULL;
 	pxQueue->u.xMutex.uxRecursiveCallCount = 0U;
-	pxQueue->u.xMutex.uxOriginalPriority = htMUTEX_NO_INHERITED_PRIORITY;
+	pxQueue->u.xMutex.pxNextHeldMutex = NULL;
 }
-#endif /* configUSE_RECURSIVE_MUTEXES */
+#endif /* configUSE_MUTEXES || configUSE_RECURSIVE_MUTEXES */
 
 #if (configUSE_COUNTING_SEMAPHORES == 1) || (configUSE_MUTEXES == 1)
 static SemaphoreHandle_t prvCreateSemaphoreWithInitialCount(
@@ -282,7 +264,11 @@ SemaphoreHandle_t htSemaphoreCreateCountingStatic(
 SemaphoreHandle_t htSemaphoreCreateMutex(void)
 {
 #if (configUSE_MUTEXES == 1)
-	return prvCreateSemaphoreWithInitialCount(1U, 1U, htQUEUE_TYPE_MUTEX);
+	QueueHandle_t xSemaphore = htQueueCreate(1U, 0U);
+	if (xSemaphore != NULL) {
+		prvInitMutexFields((htQUEUE_t *)xSemaphore, htQUEUE_TYPE_MUTEX);
+	}
+	return xSemaphore;
 #else
 	return NULL;
 #endif
@@ -293,8 +279,12 @@ SemaphoreHandle_t htSemaphoreCreateMutex(void)
  */
 SemaphoreHandle_t htSemaphoreCreateMutexStatic(htQUEUE_t *pxQueueBuffer)
 {
-#if (configUSE_MUTEXES == 1)
-	return prvCreateSemaphoreWithInitialCountStatic(1U, 1U, htQUEUE_TYPE_MUTEX, pxQueueBuffer);
+#if (configUSE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	QueueHandle_t xSemaphore = htQueueCreateStatic(1U, 0U, NULL, pxQueueBuffer);
+	if (xSemaphore != NULL) {
+		prvInitMutexFields((htQUEUE_t *)xSemaphore, htQUEUE_TYPE_MUTEX);
+	}
+	return xSemaphore;
 #else
 	(void)pxQueueBuffer;
 	return NULL;
@@ -303,21 +293,13 @@ SemaphoreHandle_t htSemaphoreCreateMutexStatic(htQUEUE_t *pxQueueBuffer)
 
 /**
  * @brief 创建递归互斥量。
- *
- * 创建一个长度为 1、项大小为 sizeof(htMutexHolder_t) 的队列，并预先塞入一条
- * “无人持有”的记录：xTaskHandle 为 NULL、递归计数 0、原始优先级为哨兵值。
- * 这把锁的持有者、递归计数和优先级继承状态全部保存在这条队列记录里。
- *
- * @return 互斥量句柄；内存不足、首次入队失败或未启用 configUSE_RECURSIVE_MUTEXES 时返回 NULL。
- * @note 未启用递归互斥量时函数体退化为 return NULL，接口仍然保留，便于上层无条件链接。
- * @note 首次入队失败时会先删除刚创建的队列再返回，避免内存泄漏。
  */
 SemaphoreHandle_t htSemaphoreCreateRecursiveMutex(void)
 {
 #if configUSE_RECURSIVE_MUTEXES == 1
 	QueueHandle_t xSemaphore = htQueueCreate(1U, 0U);
 	if (xSemaphore != NULL) {
-		prvInitRecursiveMutexFields((htQUEUE_t *)xSemaphore);
+		prvInitMutexFields((htQUEUE_t *)xSemaphore, htQUEUE_TYPE_RECURSIVE_MUTEX);
 	}
 	return xSemaphore;
 #else
@@ -330,7 +312,7 @@ SemaphoreHandle_t htSemaphoreCreateRecursiveMutexStatic(htQUEUE_t *pxQueueBuffer
 #if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
 	QueueHandle_t xSemaphore = htQueueCreateStatic(1U, 0U, NULL, pxQueueBuffer);
 	if (xSemaphore != NULL) {
-		prvInitRecursiveMutexFields((htQUEUE_t *)xSemaphore);
+		prvInitMutexFields((htQUEUE_t *)xSemaphore, htQUEUE_TYPE_RECURSIVE_MUTEX);
 	}
 	return xSemaphore;
 #else
@@ -341,11 +323,12 @@ SemaphoreHandle_t htSemaphoreCreateRecursiveMutexStatic(htQUEUE_t *pxQueueBuffer
 
 TaskHandle_t htSemaphoreGetMutexHolder(SemaphoreHandle_t xMutex)
 {
-#if configUSE_RECURSIVE_MUTEXES == 1
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xMutex;
 	TaskHandle_t xHolder = NULL;
 
-	if (pxQueue != NULL && pxQueue->ucQueueType == htQUEUE_TYPE_RECURSIVE_MUTEX) {
+	if (pxQueue != NULL &&
+			(pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX || pxQueue->ucQueueType == htQUEUE_TYPE_RECURSIVE_MUTEX)) {
 		htEnterCritical();
 		xHolder = (TaskHandle_t)pxQueue->u.xMutex.xTaskHandle;
 		htExitCritical();
@@ -404,6 +387,12 @@ UBaseType_t htSemaphoreGetCount(SemaphoreHandle_t xSemaphore)
  */
 BaseType_t htSemaphoreTake(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait)
 {
+#if (configUSE_MUTEXES == 1)
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
+	if (pxQueue != NULL && pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX) {
+		return htSemaphoreTakeMutex(xSemaphore, xTicksToWait);
+	}
+#endif
 	BaseType_t xReturn;
 	uint8_t ucBuffer[4];
 
@@ -413,15 +402,15 @@ BaseType_t htSemaphoreTake(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait
 
 /**
  * @brief 释放信号量（非阻塞）。
- *
- * @param[in] xSemaphore 信号量句柄。
- * @return htPASS 释放成功；htFAIL 参数非法或计数已达上限（二值信号量重复释放）。
- * @note 传入的是 &ucDummy：项大小为 0 时队列不会解引用它，只为满足接口形参。
- * @note 释放成功后若已有任务在等待，会唤醒其中优先级最高的一个。
- * @warning 不能在中断服务程序里调用；ISR 请用 htSemaphoreGiveFromISR()。
  */
 BaseType_t htSemaphoreGive(SemaphoreHandle_t xSemaphore)
 {
+#if (configUSE_MUTEXES == 1)
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
+	if (pxQueue != NULL && pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX) {
+		return htSemaphoreGiveMutex(xSemaphore);
+	}
+#endif
 	BaseType_t xReturn;
 	uint8_t ucDummy = 0U;
 
@@ -483,70 +472,47 @@ BaseType_t htSemaphoreGiveFromISR(SemaphoreHandle_t xSemaphore, BaseType_t *pxHi
  * @note 普通互斥量只是一个计数上限为 1 的二值令牌：没有持有者记录，
  *       既不检查“是否由自己持有”，也不支持递归获取。
  */
-BaseType_t htSemaphoreTakeMutex(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait)
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+static BaseType_t prvMutexTakeCommon(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait, BaseType_t xIsRecursive)
 {
-#if (configUSE_MUTEXES == 1)
-	return htSemaphoreTake(xSemaphore, xTicksToWait);
-#else
-	(void)xSemaphore;
-	(void)xTicksToWait;
-	return htFAIL;
-#endif
-}
-
-/**
- * @brief 获取递归互斥量（阻塞式，同一任务可重复获取）。
- *
- * @param[in] xSemaphore 递归互斥量句柄。
- * @param[in] xTicksToWait 等待超时，单位滴答；htBLOCKED_INDEFINITELY 表示永久等待。
- * @return htPASS 获取成功；htFAIL 参数非法、超时，或未启用 configUSE_RECURSIVE_MUTEXES。
- *
- * 锁状态保存在队列里那条 htMutexHolder_t 记录中，每轮循环先把它取出来判断：
- * - 记录无人持有：把持有者置为当前任务、递归计数置 1，记录放回队列即取得锁；
- * - 记录已属当前任务：递归计数加 1 即可重入，代价只有一次计数递增；
- * - 记录被其他任务持有：先按优先级继承抬高持有者优先级，再把记录放回队列，
- *   然后手工把当前任务挂到该队列的接收等待链表上阻塞（这里不用 htQueueReceive()
- *   的阻塞路径，因为要在等待期间保留“记录原样放回”的语义）。
- *
- * 阻塞前若为有限等待，还要把任务挂进延时链表，由 tick 中断负责超时唤醒；
- * 被唤醒后按 xTickCount - xStartTime 算出实际经过的滴答，扣减后带着剩余超时重试，
- * 这样即使中途被多个唤醒源打断也不会延长总等待时间。
- *
- * @note 每一轮都会重新获取一次锁状态，所以唤醒不一定代表拿到了锁——可能只是超时，
- *       也可能被别人抢先，必须回到循环顶部再试。
- * @note 有限等待超时退出时会调用 prvRestoreRecursiveMutexAfterTimeout() 撤销本次
- *       施加的优先级继承；永久等待则不会走到超时分支。
- * @note 阻塞时手工操作 xStateListItem / xEventListItem，事件链表项的排序键要按
- *       configMAX_PRIORITIES - uxPriority 重新设置，与内核其他等待链表保持一致。
- * @warning 必须在任务上下文调用，不能在中断中使用。
- */
-BaseType_t htSemaphoreTakeRecursive(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait)
-{
-#if configUSE_RECURSIVE_MUTEXES == 1
 	const TickType_t xStartTime = xTickCount;
 	TickType_t xRemainingTicks = xTicksToWait;
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
+	const uint8_t ucExpectedType = (xIsRecursive == htTRUE) ? htQUEUE_TYPE_RECURSIVE_MUTEX : htQUEUE_TYPE_MUTEX;
 
-	if (pxQueue == NULL || pxCurrentTCB == NULL || pxQueue->ucQueueType != htQUEUE_TYPE_RECURSIVE_MUTEX) {
+	if (pxQueue == NULL || pxQueue->ucQueueType != ucExpectedType) {
 		return htFAIL;
 	}
 
+	if (pxCurrentTCB == NULL) {
+		if (xIsRecursive == htTRUE) {
+			return htFAIL;
+		}
+		htEnterCritical();
+		BaseType_t xTokenRet = htFAIL;
+		if (pxQueue->u.xMutex.xTaskHandle == NULL && pxQueue->uxMessagesWaiting > 0U) {
+			pxQueue->uxMessagesWaiting = 0U;
+			pxQueue->u.xMutex.uxRecursiveCallCount = 1U;
+			xTokenRet = htPASS;
+		}
+		htExitCritical();
+		return xTokenRet;
+	}
+
 	for (;;) {
-		/* 直接在临界区内操作内嵌的 u.xMutex，不再通过 htQueueReceive/Send 反复入队，
-		 * 彻底消除持有期间放回记录导致等待者被虚假唤醒/活锁的缺陷。 */
 		htEnterCritical();
 		htMutexHolder_t *pxHolder = &(pxQueue->u.xMutex);
 
-		if (pxHolder->xTaskHandle == NULL) {
+		if (pxHolder->xTaskHandle == NULL && pxQueue->uxMessagesWaiting > 0U) {
 			pxHolder->xTaskHandle = pxCurrentTCB;
 			pxHolder->uxRecursiveCallCount = 1U;
-			pxHolder->uxOriginalPriority = htMUTEX_NO_INHERITED_PRIORITY;
 			pxQueue->uxMessagesWaiting = 0U;
+			prvPushHeldMutex(pxCurrentTCB, pxQueue);
 			htExitCritical();
 			return htPASS;
 		}
 
-		if (pxHolder->xTaskHandle == pxCurrentTCB) {
+		if (xIsRecursive == htTRUE && pxHolder->xTaskHandle == pxCurrentTCB) {
 			if (pxHolder->uxRecursiveCallCount == UINT32_MAX) {
 				htExitCritical();
 				return htFAIL;
@@ -556,7 +522,7 @@ BaseType_t htSemaphoreTakeRecursive(SemaphoreHandle_t xSemaphore, TickType_t xTi
 			return htPASS;
 		}
 
-		/* 锁在别人手里且无剩余等待时间：不继承、不唤醒，立即失败。 */
+		/* 锁在别人手里（或非递归互斥量自身已持有）且无剩余等待时间：不继承、不唤醒，立即失败。 */
 		if (xRemainingTicks == 0U) {
 			htExitCritical();
 			return htFAIL;
@@ -568,7 +534,9 @@ BaseType_t htSemaphoreTakeRecursive(SemaphoreHandle_t xSemaphore, TickType_t xTi
 		}
 
 		/* 锁被其他任务持有：提升持有者优先级并将当前任务挂入等待链表阻塞。 */
-		prvInheritMutexOwnerPriority(pxHolder);
+		if (pxHolder->xTaskHandle != pxCurrentTCB) {
+			prvInheritMutexOwnerPriority(pxHolder->xTaskHandle, (UBaseType_t)pxCurrentTCB->uxPriority);
+		}
 
 		htListRemove(&(pxCurrentTCB->xStateListItem));
 		htSchedClearReadyPriorityIfEmpty(pxCurrentTCB->uxPriority);
@@ -597,51 +565,50 @@ BaseType_t htSemaphoreTakeRecursive(SemaphoreHandle_t xSemaphore, TickType_t xTi
 			const TickType_t xElapsed = xTickCount - xStartTime;
 			if (xElapsed >= xTicksToWait) {
 				htEnterCritical();
-				prvDisinheritRecursiveMutexAfterTimeout(pxQueue);
+				if (pxQueue->u.xMutex.xTaskHandle != NULL) {
+					prvRecalculateMutexOwnerPriority(pxQueue->u.xMutex.xTaskHandle);
+				}
 				htExitCritical();
 				return htFAIL;
 			}
 			xRemainingTicks = xTicksToWait - xElapsed;
 		}
 	}
-#else
-	(void)xSemaphore;
-	(void)xTicksToWait;
-	return htFAIL;
-#endif
 }
 
-BaseType_t htSemaphoreGiveMutex(SemaphoreHandle_t xSemaphore)
+static BaseType_t prvMutexGiveCommon(SemaphoreHandle_t xSemaphore, BaseType_t xIsRecursive)
 {
-#if (configUSE_MUTEXES == 1)
-	return htSemaphoreGive(xSemaphore);
-#else
-	(void)xSemaphore;
-	return htFAIL;
-#endif
-}
-
-BaseType_t htSemaphoreGiveRecursive(SemaphoreHandle_t xSemaphore)
-{
-#if configUSE_RECURSIVE_MUTEXES == 1
 	BaseType_t xReturn = htFAIL;
 	BaseType_t xYieldRequired = htFALSE;
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
+	const uint8_t ucExpectedType = (xIsRecursive == htTRUE) ? htQUEUE_TYPE_RECURSIVE_MUTEX : htQUEUE_TYPE_MUTEX;
 
-	if (pxQueue == NULL || pxCurrentTCB == NULL || pxQueue->ucQueueType != htQUEUE_TYPE_RECURSIVE_MUTEX) {
+	if (pxQueue == NULL || pxQueue->ucQueueType != ucExpectedType) {
 		return htFAIL;
 	}
 
 	htEnterCritical();
 	htMutexHolder_t *pxHolder = &(pxQueue->u.xMutex);
-	if (pxHolder->xTaskHandle == pxCurrentTCB && pxHolder->uxRecursiveCallCount > 0U) {
+	if (xIsRecursive == htFALSE && pxCurrentTCB == NULL && pxHolder->xTaskHandle == NULL) {
+		if (pxQueue->uxMessagesWaiting == 0U) {
+			pxQueue->uxMessagesWaiting = 1U;
+			pxHolder->uxRecursiveCallCount = 0U;
+			(void)prvUnblockMutexWaiter(&(pxQueue->xTasksWaitingToReceive));
+			xReturn = htPASS;
+		}
+		htExitCritical();
+		return xReturn;
+	}
+
+	if (pxCurrentTCB != NULL && pxHolder->xTaskHandle == pxCurrentTCB && pxHolder->uxRecursiveCallCount > 0U) {
 		pxHolder->uxRecursiveCallCount--;
 		if (pxHolder->uxRecursiveCallCount == 0U) {
 			const UBaseType_t uxPriorityBeforeRestore = pxCurrentTCB->uxPriority;
-			/* 最后一层释放：撤销优先级继承、清空持有者并唤醒最高优先级等待者。 */
-			prvRestoreMutexOwnerPriority(pxHolder);
+			/* 最外层释放：从持锁链摘除、清空持有者，再按剩余持锁的等待者重算优先级。 */
+			prvRemoveHeldMutex(pxCurrentTCB, pxQueue);
 			pxHolder->xTaskHandle = NULL;
 			pxQueue->uxMessagesWaiting = 1U;
+			prvRecalculateMutexOwnerPriority(pxCurrentTCB);
 
 			htTCB_t *pxUnblocked = prvUnblockMutexWaiter(&(pxQueue->xTasksWaitingToReceive));
 #if (configUSE_PREEMPTION == 1)
@@ -662,6 +629,45 @@ BaseType_t htSemaphoreGiveRecursive(SemaphoreHandle_t xSemaphore)
 		htTaskYield();
 	}
 	return xReturn;
+}
+#endif /* configUSE_MUTEXES || configUSE_RECURSIVE_MUTEXES */
+
+BaseType_t htSemaphoreTakeMutex(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait)
+{
+#if (configUSE_MUTEXES == 1)
+	return prvMutexTakeCommon(xSemaphore, xTicksToWait, htFALSE);
+#else
+	(void)xSemaphore;
+	(void)xTicksToWait;
+	return htFAIL;
+#endif
+}
+
+BaseType_t htSemaphoreTakeRecursive(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait)
+{
+#if configUSE_RECURSIVE_MUTEXES == 1
+	return prvMutexTakeCommon(xSemaphore, xTicksToWait, htTRUE);
+#else
+	(void)xSemaphore;
+	(void)xTicksToWait;
+	return htFAIL;
+#endif
+}
+
+BaseType_t htSemaphoreGiveMutex(SemaphoreHandle_t xSemaphore)
+{
+#if (configUSE_MUTEXES == 1)
+	return prvMutexGiveCommon(xSemaphore, htFALSE);
+#else
+	(void)xSemaphore;
+	return htFAIL;
+#endif
+}
+
+BaseType_t htSemaphoreGiveRecursive(SemaphoreHandle_t xSemaphore)
+{
+#if configUSE_RECURSIVE_MUTEXES == 1
+	return prvMutexGiveCommon(xSemaphore, htTRUE);
 #else
 	(void)xSemaphore;
 	return htFAIL;

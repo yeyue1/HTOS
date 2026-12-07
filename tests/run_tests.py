@@ -118,6 +118,17 @@ TEST_SPECS = {
             "-DconfigUSE_EVENT_GROUPS=1",
         ],
     },
+    "test_streambuf.out": {
+        "sources": [
+            "test_streambuf.c",
+            "unity.c",
+            "../kernel/htstreambuf.c",
+            "../kernel/htlist.c",
+        ],
+        "extra_flags": [
+            "-DconfigUSE_STREAM_BUFFERS=1",
+        ],
+    },
     "test_pool.out": {
         "sources": [
             "test_pool.c",

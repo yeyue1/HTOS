@@ -42,6 +42,8 @@ enum {
 /** @brief 新建任务时填充整个栈的标记值，用于运行时检查栈是否被写穿。 */
 #define htTASK_STACK_FILL_VALUE ((StackType_t)0xA5A5A5A5U)
 
+struct htQueueDefinition;
+
 /**
  * @brief 任务控制块（TCB）。
  *
@@ -63,6 +65,9 @@ typedef struct htTaskControlBlock {
 	uint64_t ullRunTimeCounter; /**< 任务累计运行周期计数（64 位防 59.6 s 回绕） */
 #endif
 	StackType_t *pxStack; /**< 任务栈的起始地址（栈底），栈溢出检查从这里开始扫描 */
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+	struct htQueueDefinition *pxHeldMutexList; /**< 当前持有的互斥量侵入式单链表，用于嵌套继承回退 */
+#endif
 #if (configUSE_TASK_NOTIFICATIONS == 1)
 	uint32_t ulNotifiedValue; /**< 32 位任务通知值 */
 #endif

@@ -175,6 +175,24 @@ uint32_t htLatencyCyclesToUs(uint32_t ulCycles)
 	return (ulCycles + (ulCyclesPerUs / 2U)) / ulCyclesPerUs;
 }
 
+uint32_t htLatencyAverageUs(uint64_t ullTotalCycles, uint32_t ulCount)
+{
+	if (ulCount == 0U) {
+		return 0U;
+	}
+
+	/* 等比右移至 32 位再做单指令 UDIV，避免链接 libgcc 的 __udivmoddi4。 */
+	while (ullTotalCycles > (uint64_t)UINT32_MAX) {
+		ullTotalCycles >>= 1U;
+		ulCount >>= 1U;
+		if (ulCount == 0U) {
+			return htLatencyCyclesToUs(UINT32_MAX);
+		}
+	}
+
+	return htLatencyCyclesToUs((uint32_t)ullTotalCycles / ulCount);
+}
+
 #else /* configUSE_LATENCY_STATS == 0 */
 
 /* 关闭时本文件是空翻译单元；留一个类型定义，免得严格模式下报警"空翻译单元"。 */

@@ -311,8 +311,10 @@ static size_t shellExtParseNumber(char *string)
     }
     if (type == NUM_TYPE_FLOAT && devide != 0)
     {
+        uint32_t floatBits = 0U;
         valueFloat = (float)valueInt / devide * sign;
-        return *(size_t *)(&valueFloat);
+        memcpy(&floatBits, &valueFloat, sizeof(floatBits));
+        return (size_t)floatBits;
     }
     else
     {

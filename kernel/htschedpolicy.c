@@ -12,7 +12,7 @@
 #include "htPort.h"
 #include "htkernel_internal.h"
 
-_Static_assert((configMAX_PRIORITIES > 0) && (configMAX_PRIORITIES <= 32),
+_Static_assert((configMAX_PRIORITIES >= 1) && (configMAX_PRIORITIES < 33),
 		"O(1) ready priority bitmap requires 1 <= configMAX_PRIORITIES <= 32");
 
 /** @brief 32 位就绪优先级位图：bit p 为 1 表示 pxReadyTasksLists[p] 非空。 */
