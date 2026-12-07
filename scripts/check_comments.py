@@ -3,7 +3,7 @@
 
 用法（在仓库根目录执行）：
 
-    python scripts/check_comments.py include/httask.h kernel/httask.c
+    python scripts/check_comments.py kernel/include/httask.h kernel/core/httask.c
 
 对每个文件：
   1. 剥离 /* */ 与 // 注释（正确跳过字符串与字符常量），与 HEAD 版本比较代码文本；

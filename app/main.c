@@ -363,42 +363,10 @@ static void prv_boot_banner(void)
 	APP_PUTS("==================================================\r\n");
 }
 
-#if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
-void mcd_htos_write(const char *buf, size_t len)
-{
-	if ((buf != NULL) && (len > 0U)) {
-		board_console_write_panic(buf, (uint32_t)len);
-	}
-}
-#endif
-
 #if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
-uint16_t htShellPortWrite(const char *data, uint16_t len)
-{
-	if ((data != NULL) && (len > 0U)) {
-		board_console_write(data, (uint32_t)len);
-	}
-	return len;
-}
-
-uint16_t htShellPortRead(char *data, uint16_t len)
-{
-	return (uint16_t)board_console_read(data, (uint32_t)len);
-}
-
 void htShellPortLedSet(int state)
 {
 	board_led_set((uint8_t)(state != 0));
-}
-
-void htShellPortLock(void)
-{
-	board_console_lock();
-}
-
-void htShellPortUnlock(void)
-{
-	board_console_unlock();
 }
 
 void board_console_rx_isr_hook(void)
@@ -598,14 +566,20 @@ int main(void)
 		prv_fatal("watchdog registration", s_last_error);
 	}
 
+#if (defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)) || (defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1))
+	{
+		const htConsoleDevice_t *console_dev = board_get_console_device();
 #if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
-	(void)mcd_htos_init();
+		mcd_htos_set_console(console_dev);
+		(void)mcd_htos_init();
 #endif
-
 #if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
-	if ((shellPortInit() != 0) || (shellPortCreateTask() != 0)) {
-		s_last_error = APP_ERR_SHELL;
-		prv_fatal("shell task", s_last_error);
+		shellPortSetConsole(console_dev);
+		if ((shellPortInit() != 0) || (shellPortCreateTask() != 0)) {
+			s_last_error = APP_ERR_SHELL;
+			prv_fatal("shell task", s_last_error);
+		}
+#endif
 	}
 #endif
 

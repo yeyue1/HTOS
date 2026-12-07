@@ -80,21 +80,22 @@ jobs:
       - name: Check formatting
         run: |
           clang-format --dry-run --Werror \
-            include/*.h \
-            kernel/*.c \
-            portable/Cortex-M/htPort.h portable/Cortex-M/htPortContext.c \
-            portable/Host/htPort.h \
+            kernel/include/*.h \
+            kernel/private/*.h \
+            kernel/*/*.c \
+            arch/arm/cortex-m3/htPort.h arch/arm/cortex-m3/htPortContext.c \
+            arch/host/htPort.h \
             app/main.c \
-            board/board.c board/board.h board/retarget.c board/stm32f1xx_hal_conf.h board/stm32f1xx_it.c \
-            Trace/coredump/osal/htosAdaptation.h Trace/coredump/osal/htosAdaptation.c \
-            lettershell/src/shell_port.h lettershell/src/shell_port.c lettershell/src/shell_cfg_user.h \
+            bsp/stm32f103c8t6/board.c bsp/stm32f103c8t6/board.h bsp/stm32f103c8t6/retarget.c bsp/stm32f103c8t6/stm32f1xx_hal_conf.h bsp/stm32f103c8t6/stm32f1xx_it.c \
+            components/coredump/htosAdaptation.h components/coredump/htosAdaptation.c \
+            components/shell/shell_port.h components/shell/shell_port.c components/shell/shell_cfg_user.h \
             tests/stubs/core_cm3.h tests/stubs/stm32f1xx.h tests/stubs/stm32f1xx_hal.h \
             tests/test_*.c
 
       - name: Run clang-tidy safety checks across all kernel sources
         run: |
           clang-tidy \
-            kernel/*.c \
+            kernel/*/*.c \
             --checks='-*,clang-analyzer-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-sizeof-expression,bugprone-suspicious-memory-comparison,bugprone-branch-clone' \
             --warnings-as-errors='*' \
             -- -std=c11 -DHTOS_HOST_TEST \
@@ -102,7 +103,7 @@ jobs:
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
             -DconfigUSE_STREAM_BUFFERS=1 -DconfigUSE_TICKLESS_IDLE=1 \
-            -Iinclude -Iportable/Host -Itests/stubs
+            -Ikernel/include -Ikernel/private -Iarch/host -Itests/stubs
 
       - name: Verify HAL-free kernel boundary
         run: |
@@ -118,20 +119,20 @@ jobs:
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
             -DconfigUSE_STREAM_BUFFERS=1 -DconfigUSE_TICKLESS_IDLE=1 \
-            -Iinclude -Iportable/Host -Itests/stubs \
-            kernel/*.c
+            -Ikernel/include -Ikernel/private -Iarch/host -Itests/stubs \
+            kernel/*/*.c
 
       - name: Compile GCC-compatible Cortex-M3 port
         run: |
           clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
             -std=c11 -Wall -Wextra -Wpedantic -Werror \
-            -Itests/stubs -Iinclude -Iportable/Cortex-M \
-            portable/Cortex-M/htPortContext.c
+            -Itests/stubs -Ikernel/include -Ikernel/private -Iarch/arm/cortex-m3 \
+            arch/arm/cortex-m3/htPortContext.c
           clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
             -std=c11 -Wall -Wextra -Wpedantic -Werror \
             -DconfigUSE_TICKLESS_IDLE=1 \
-            -Itests/stubs -Iinclude -Iportable/Cortex-M \
-            portable/Cortex-M/htPortContext.c
+            -Itests/stubs -Ikernel/include -Ikernel/private -Iarch/arm/cortex-m3 \
+            arch/arm/cortex-m3/htPortContext.c
 
       - name: Run cppcheck across all kernel sources
         run: |
@@ -146,8 +147,8 @@ jobs:
             -DconfigUSE_SCHED_POLICY_FAIR_SHARE=1 -DconfigUSE_SCHED_POLICY_EDF=1 \
             -DconfigUSE_TIMERS=1 -DconfigUSE_EVENT_GROUPS=1 -DconfigUSE_BLOCK_POOL=1 \
             -DconfigUSE_STREAM_BUFFERS=1 -DconfigUSE_TICKLESS_IDLE=1 \
-            -Iinclude -Iportable/Host -Itests/stubs \
-            kernel/*.c
+            -Ikernel/include -Ikernel/private -Iarch/host -Itests/stubs \
+            kernel/*/*.c
 
   arm-cross-build:
     name: ARM Cortex-M3 cross-build matrix

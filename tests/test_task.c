@@ -173,6 +173,13 @@ void htResumeScheduler(void)
 	}
 }
 
+BaseType_t htSchedulerIsSuspended(void)
+{
+	return (scheduler_suspend_nesting != 0U) ? htTRUE : htFALSE;
+}
+
+void htSchedulerRecordPendedTick(void) {}
+
 /** @brief 空实现：主机侧没有启动汇编，仅用于满足链接。 */
 void vPortStartFirstTask(void) {}
 
@@ -985,6 +992,40 @@ static void test_priority_set_preserves_inherited_priority_while_holding_mutex(v
 }
 #endif
 
+/**
+ * @brief K3：挂起位于延时链表头的任务必须立即刷新 xNextTaskUnblockTime，保证 Tickless 预算准确。
+ */
+static void test_suspend_delayed_task_refreshes_next_unblock_time(void)
+{
+	reset_test_state();
+	htTCB_t current;
+	htTCB_t early;
+	htTCB_t late;
+	initialise_task(&current, "curr", 1U);
+	initialise_task(&early, "early", 2U);
+	initialise_task(&late, "late", 2U);
+
+	xTickCount = 100U;
+	pxCurrentTCB = &early;
+	htTaskDelay(10U); /* wake at 110 */
+	pxCurrentTCB = &late;
+	htTaskDelay(40U); /* wake at 140 */
+	pxCurrentTCB = &current;
+
+	TEST_ASSERT_EQUAL(110U, xNextTaskUnblockTime);
+
+	/* 挂起最早到期的 early：xNextTaskUnblockTime 必须立即推进到 140。 */
+	htTaskSuspend(&early);
+	TEST_ASSERT_EQUAL(HT_TASK_SUSPENDED, early.uxTaskState);
+	TEST_ASSERT_EQUAL(140U, xNextTaskUnblockTime);
+
+	/* 再挂起 late：延时表清空，xNextTaskUnblockTime 恢复 htBLOCKED_INDEFINITELY。 */
+	htTaskSuspend(&late);
+	TEST_ASSERT_EQUAL(HT_TASK_SUSPENDED, late.uxTaskState);
+	TEST_ASSERT_EQUAL(htBLOCKED_INDEFINITELY, xNextTaskUnblockTime);
+	TEST_ASSERT_EQUAL(0U, critical_nesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_task.c");
@@ -1018,5 +1059,6 @@ int main(void)
 #if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 	RUN_TEST(test_priority_set_preserves_inherited_priority_while_holding_mutex);
 #endif
+	RUN_TEST(test_suspend_delayed_task_refreshes_next_unblock_time);
 	return UnityEnd();
 }
