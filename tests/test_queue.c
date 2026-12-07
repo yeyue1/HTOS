@@ -61,6 +61,8 @@ static TickType_t ticks_advanced_on_yield;
 static UBaseType_t yield_count;
 /** 记录中断临界区嵌套次数，验证 FromISR 临界区配对。 */
 static UBaseType_t isr_critical_nesting;
+/** 可选让出观察钩子：用于在阻塞瞬间断言传递继承峰值优先级。 */
+static void (*yield_observer)(void);
 
 /**
  * @brief 替换内核的动态分配：统计次数，并可注入分配失败。
@@ -181,6 +183,9 @@ void __enable_irq(void)
 void htTaskYield(void)
 {
 	yield_count++;
+	if (yield_observer != NULL) {
+		yield_observer();
+	}
 	if (pxCurrentTCB == NULL || ticks_advanced_on_yield == 0U) {
 		return;
 	}
@@ -1383,6 +1388,103 @@ static void test_queue_send_to_front_and_isr_symmetric_apis(void)
 	TEST_ASSERT_EQUAL(0U, isr_critical_nesting);
 }
 
+static htTCB_t *s_pi_chain_a;
+static htTCB_t *s_pi_chain_b;
+static htTCB_t *s_pi_chain_c;
+static htQUEUE_t *s_pi_chain_m1;
+static htQUEUE_t *s_pi_chain_m2;
+static UBaseType_t s_pi_observed_a_prio;
+static UBaseType_t s_pi_observed_b_prio;
+static UBaseType_t s_pi_observed_m1_head_val;
+static htQUEUE_t *s_pi_observed_c_waiting;
+
+static void prv_observe_transitive_pi_peak(void)
+{
+	s_pi_observed_a_prio = s_pi_chain_a->uxPriority;
+	s_pi_observed_b_prio = s_pi_chain_b->uxPriority;
+	s_pi_observed_c_waiting = s_pi_chain_c->pxWaitingMutex;
+	htListItem_t *head = htListGetHead(&(s_pi_chain_m1->xTasksWaitingToReceive));
+	s_pi_observed_m1_head_val = (head != NULL) ? htListGetItemValue(head) : 0U;
+}
+
+/**
+ * @brief K1：3 跳传递式优先级继承（C 等 M2 -> B 等 M1 -> A 持 M1）与超时传递回退。
+ */
+static void test_transitive_mutex_priority_inheritance_and_timeout_rollback(void)
+{
+	reset_test_state();
+	yield_observer = NULL;
+
+	SemaphoreHandle_t m1 = htSemaphoreCreateMutex();
+	SemaphoreHandle_t m2 = htSemaphoreCreateMutex();
+	htTCB_t task_a = {0};
+	htTCB_t task_b = {0};
+	htTCB_t task_c = {0};
+	BaseType_t rc;
+
+	TEST_ASSERT_NOT_NULL(m1);
+	TEST_ASSERT_NOT_NULL(m2);
+
+	/* 1) A(prio 1) 持有 M1 */
+	initialise_current_task(&task_a, 1U);
+	rc = htSemaphoreTakeMutex(m1, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+
+	/* 2) B(prio 2) 持有 M2，并阻塞在 M1 上 -> A 被直接继承至 2 */
+	initialise_current_task(&task_b, 2U);
+	rc = htSemaphoreTakeMutex(m2, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	block_task_on(&(m1->xTasksWaitingToReceive), &task_b, 2U);
+	task_b.pxWaitingMutex = (htQUEUE_t *)m1;
+	task_a.uxPriority = 2U;
+	htListRemove(&(task_a.xStateListItem));
+	htListInsertEnd(&(pxReadyTasksLists[2]), &(task_a.xStateListItem));
+
+	/* 3) C(prio 5) 限时等待 M2 -> 经由 B->M1->A 传递，B 与 A 同步抬升至 5，且 M1 等待表按 5 重排 */
+	initialise_current_task(&task_c, 5U);
+	s_pi_chain_a = &task_a;
+	s_pi_chain_b = &task_b;
+	s_pi_chain_c = &task_c;
+	s_pi_chain_m1 = (htQUEUE_t *)m1;
+	s_pi_chain_m2 = (htQUEUE_t *)m2;
+	s_pi_observed_a_prio = 0U;
+	s_pi_observed_b_prio = 0U;
+	s_pi_observed_m1_head_val = 0U;
+	s_pi_observed_c_waiting = NULL;
+
+	yield_observer = prv_observe_transitive_pi_peak;
+	ticks_advanced_on_yield = 5U;
+	rc = htSemaphoreTakeMutex(m2, 5U);
+	yield_observer = NULL;
+
+	TEST_ASSERT_EQUAL(htFAIL, rc);
+	TEST_ASSERT_EQUAL(5U, s_pi_observed_b_prio);
+	TEST_ASSERT_EQUAL(5U, s_pi_observed_a_prio);
+	TEST_ASSERT(s_pi_observed_c_waiting == s_pi_chain_m2);
+	TEST_ASSERT_EQUAL(configMAX_PRIORITIES - 5U, s_pi_observed_m1_head_val);
+
+	/* 4) C 超时离队后：C.pxWaitingMutex 清零，B 回退至 2，且沿 M1 传递使 A 也回退至 2 */
+	TEST_ASSERT_NULL(task_c.pxWaitingMutex);
+	TEST_ASSERT_EQUAL(2U, task_b.uxPriority);
+	TEST_ASSERT_EQUAL(2U, task_a.uxPriority);
+
+	/* 5) A 释放 M1：A 回退到基础优先级 1，B 被唤醒且 B.pxWaitingMutex 清零 */
+	pxCurrentTCB = &task_a;
+	rc = htSemaphoreGiveMutex(m1);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	TEST_ASSERT_EQUAL(1U, task_a.uxPriority);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, task_b.uxTaskState);
+	TEST_ASSERT_NULL(task_b.pxWaitingMutex);
+
+	/* 清理 B 持有的 M2 */
+	pxCurrentTCB = &task_b;
+	rc = htSemaphoreGiveMutex(m2);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	htSemaphoreDelete(m1);
+	htSemaphoreDelete(m2);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_queue.c");
@@ -1417,5 +1519,6 @@ int main(void)
 	RUN_TEST(test_plain_mutex_ownership_and_priority_inheritance);
 	RUN_TEST(test_nested_multi_mutex_out_of_order_disinheritance_and_set_prio);
 	RUN_TEST(test_queue_send_to_front_and_isr_symmetric_apis);
+	RUN_TEST(test_transitive_mutex_priority_inheritance_and_timeout_rollback);
 	return UnityEnd();
 }

@@ -269,11 +269,65 @@ static void test_memory_coredump_store_and_replay_to_serial(void)
 	TEST_ASSERT_NOT_NULL(strstr(s_serial_log, "bytes : "));
 }
 
+typedef struct {
+	char buf[8192];
+	size_t len;
+	uint32_t panic_calls;
+} mock_mcd_console_t;
+
+static void prv_mock_mcd_write_panic(void *pvCtx, const char *pcData, size_t uxLen)
+{
+	mock_mcd_console_t *ctx = (mock_mcd_console_t *)pvCtx;
+	ctx->panic_calls++;
+	size_t copy_len = uxLen;
+	if ((ctx->len + copy_len + 1U) > sizeof(ctx->buf)) {
+		copy_len = sizeof(ctx->buf) - 1U - ctx->len;
+	}
+	if (copy_len > 0U) {
+		memcpy(&ctx->buf[ctx->len], pcData, copy_len);
+		ctx->len += copy_len;
+		ctx->buf[ctx->len] = '\0';
+	}
+}
+
+/**
+ * @brief A1：验证 mcd_htos_set_console() 依赖注入将 CoreDump 恐慌输出定向到 htConsoleDevice_t::writePanic。
+ */
+static void test_coredump_routes_output_to_injected_console(void)
+{
+	static const htConsoleOps_t ops = {
+			.write = NULL,
+			.read = NULL,
+			.writePanic = prv_mock_mcd_write_panic,
+			.lock = NULL,
+			.unlock = NULL,
+	};
+	static mock_mcd_console_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	const htConsoleDevice_t dev = {.pxOps = &ops, .pvContext = &ctx};
+
+	prv_reset_env();
+	TaskHandle_t hA = htTaskCreateStatic(prv_dummy_task, "diT", 128U, NULL, HT_NORMAL_TASK, s_stack_a, &s_tcb_a);
+	TEST_ASSERT_NOT_NULL(hA);
+	pxCurrentTCB = (htTCB_t *)hA;
+
+	mcd_htos_set_console(&dev);
+	const int rc = mcd_dump_serial();
+	mcd_htos_set_console(NULL);
+
+	TEST_ASSERT_EQUAL(MCD_OK, rc);
+	TEST_ASSERT_EQUAL(0U, s_serial_log_len);
+	TEST_ASSERT(ctx.panic_calls > 0U);
+	TEST_ASSERT_NOT_NULL(strstr(ctx.buf, "coredump start : {\n"));
+	TEST_ASSERT_NOT_NULL(strstr(ctx.buf, "\n} coredump end\n"));
+}
+
 int main(void)
 {
 	UnityBegin(__FILE__);
 	RUN_TEST(test_coredump_elf_header_note_padding_and_task_memarea);
 	RUN_TEST(test_hardfault_hook_preserves_fault_and_callee_registers);
 	RUN_TEST(test_memory_coredump_store_and_replay_to_serial);
+	RUN_TEST(test_coredump_routes_output_to_injected_console);
 	return UnityEnd();
 }

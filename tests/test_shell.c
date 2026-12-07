@@ -145,6 +145,7 @@ static void test_shell_builtin_help_sysinfo_ps_and_lat(void)
 	prv_run_line("help\r");
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "sysinfo"));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "ps"));
+	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "mem"));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "lat"));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "sched"));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "led"));
@@ -157,6 +158,11 @@ static void test_shell_builtin_help_sysinfo_ps_and_lat(void)
 	prv_run_line("ps\r");
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "name     s prio stk rt%"));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "worker"));
+
+	prv_run_line("mem\r");
+	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "[mem] total="));
+	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "frag=0%"));
+	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "integrity=OK"));
 
 	prv_run_line("lat\r");
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "[lat] crit_max="));
@@ -199,10 +205,91 @@ static void test_shell_sched_hotswitch_led_and_unknown_cmd(void)
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "Command not Found"));
 }
 
+typedef struct {
+	char tx[1024];
+	size_t tx_len;
+	const char *rx;
+	size_t rx_pos;
+	size_t rx_len;
+	uint32_t lock_calls;
+	uint32_t unlock_calls;
+} mock_console_ctx_t;
+
+static size_t prv_mock_console_write(void *pvCtx, const char *pcData, size_t uxLen)
+{
+	mock_console_ctx_t *ctx = (mock_console_ctx_t *)pvCtx;
+	size_t copy_len = uxLen;
+	if ((ctx->tx_len + copy_len + 1U) > sizeof(ctx->tx)) {
+		copy_len = sizeof(ctx->tx) - 1U - ctx->tx_len;
+	}
+	if (copy_len > 0U) {
+		memcpy(&ctx->tx[ctx->tx_len], pcData, copy_len);
+		ctx->tx_len += copy_len;
+		ctx->tx[ctx->tx_len] = '\0';
+	}
+	return uxLen;
+}
+
+static size_t prv_mock_console_read(void *pvCtx, char *pcBuf, size_t uxLen)
+{
+	mock_console_ctx_t *ctx = (mock_console_ctx_t *)pvCtx;
+	size_t count = 0U;
+	while ((count < uxLen) && (ctx->rx_pos < ctx->rx_len)) {
+		pcBuf[count++] = ctx->rx[ctx->rx_pos++];
+	}
+	return count;
+}
+
+static void prv_mock_console_lock(void *pvCtx)
+{
+	((mock_console_ctx_t *)pvCtx)->lock_calls++;
+}
+
+static void prv_mock_console_unlock(void *pvCtx)
+{
+	((mock_console_ctx_t *)pvCtx)->unlock_calls++;
+}
+
+/**
+ * @brief A1：验证 shellPortSetConsole() 依赖注入把读写与锁完全路由到 htConsoleDevice_t，不触碰弱钩子。
+ */
+static void test_shell_uses_injected_console_device(void)
+{
+	static const htConsoleOps_t ops = {
+			.write = prv_mock_console_write,
+			.read = prv_mock_console_read,
+			.writePanic = NULL,
+			.lock = prv_mock_console_lock,
+			.unlock = prv_mock_console_unlock,
+	};
+	mock_console_ctx_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.rx = "mem\r";
+	ctx.rx_len = strlen(ctx.rx);
+
+	const htConsoleDevice_t dev = {.pxOps = &ops, .pvContext = &ctx};
+
+	prv_reset_env();
+	s_tx_len = 0U;
+	s_tx_buf[0] = '\0';
+
+	shellPortSetConsole(&dev);
+	const uint32_t processed = shellPortPollOnce();
+	shellPortSetConsole(NULL);
+
+	TEST_ASSERT_EQUAL((int)ctx.rx_len, (int)processed);
+	TEST_ASSERT_EQUAL(0U, s_tx_len);
+	TEST_ASSERT_NOT_NULL(strstr(ctx.tx, "[mem] total="));
+	TEST_ASSERT_NOT_NULL(strstr(ctx.tx, "integrity=OK"));
+	TEST_ASSERT(ctx.lock_calls > 0U);
+	TEST_ASSERT_EQUAL(ctx.lock_calls, ctx.unlock_calls);
+}
+
 int main(void)
 {
 	UnityBegin(__FILE__);
 	RUN_TEST(test_shell_builtin_help_sysinfo_ps_and_lat);
 	RUN_TEST(test_shell_sched_hotswitch_led_and_unknown_cmd);
+	RUN_TEST(test_shell_uses_injected_console_device);
 	return UnityEnd();
 }

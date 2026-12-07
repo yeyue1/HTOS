@@ -525,6 +525,93 @@ static void test_allocator_relinks_successor_after_split(void)
 }
 
 /**
+ * @brief A2：验证 htGetHeapStats() 准确报告最大可用块、块数量与外部碎片率，且 htHeapCheckIntegrity() 通过。
+ */
+static void test_heap_stats_reports_fragmentation_and_largest_block(void)
+{
+	htMemInit();
+	htHeapStats_t stats;
+	htGetHeapStats(&stats);
+
+	TEST_ASSERT_EQUAL(htGetTotalHeapSize(), stats.uxTotalBytes);
+	TEST_ASSERT_EQUAL(htGetFreeHeapSize(), stats.uxFreeBytes);
+	TEST_ASSERT_EQUAL(htGetMinimumEverFreeHeapSize(), stats.uxMinEverFreeBytes);
+	TEST_ASSERT_EQUAL(0U, stats.ulUsedBlockCount);
+	TEST_ASSERT_EQUAL(1U, stats.ulFreeBlockCount);
+	TEST_ASSERT_EQUAL(0U, stats.ulFragmentPct);
+	TEST_ASSERT(stats.uxLargestFreeBlock > (configTOTAL_HEAP_SIZE / 2U));
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+
+	/* TLSF O(1) 查找按二级档位向上取整，扣去一档宽度（512 B）内必然可一次性成功申请。 */
+	void *whole = htPortMalloc(stats.uxLargestFreeBlock - 512U);
+	TEST_ASSERT_NOT_NULL(whole);
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+	htPortFree(whole);
+
+	/* 构造棋盘碎片：分配 4 块后释放第 0、2 块，形成至少 2 个分离空闲块。 */
+	void *p0 = htPortMalloc(512U);
+	void *p1 = htPortMalloc(128U);
+	void *p2 = htPortMalloc(512U);
+	void *p3 = htPortMalloc(128U);
+	TEST_ASSERT_NOT_NULL(p0);
+	TEST_ASSERT_NOT_NULL(p1);
+	TEST_ASSERT_NOT_NULL(p2);
+	TEST_ASSERT_NOT_NULL(p3);
+
+	htPortFree(p0);
+	htPortFree(p2);
+	htGetHeapStats(&stats);
+	TEST_ASSERT_EQUAL(2U, stats.ulUsedBlockCount);
+	TEST_ASSERT(stats.ulFreeBlockCount >= 2U);
+	TEST_ASSERT(stats.ulFragmentPct > 0U);
+	TEST_ASSERT(stats.ulFragmentPct < 100U);
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+
+	htPortFree(p1);
+	htPortFree(p3);
+	htGetHeapStats(&stats);
+	TEST_ASSERT_EQUAL(0U, stats.ulUsedBlockCount);
+	TEST_ASSERT_EQUAL(1U, stats.ulFreeBlockCount);
+	TEST_ASSERT_EQUAL(0U, stats.ulFragmentPct);
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+	TEST_ASSERT_EQUAL(0, uxCriticalNesting);
+}
+
+/**
+ * @brief A2：人为破坏物理块头元数据后，htHeapCheckIntegrity() 必须检测出损坏并返回 htFAIL。
+ */
+static void test_heap_integrity_detects_corrupted_header(void)
+{
+	htMemInit();
+	void *p0 = htPortMalloc(128U);
+	void *p1 = htPortMalloc(128U);
+	TEST_ASSERT_NOT_NULL(p0);
+	TEST_ASSERT_NOT_NULL(p1);
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+
+	/* 篡改 p1 块头的 prev_phys_block 指针（越界写坏元数据场景）。 */
+	block_header_t *hdr1 = (block_header_t *)((char *)p1 - TLSF_BLOCK_START_OFFSET);
+	block_header_t *saved_prev = hdr1->prev_phys_block;
+	hdr1->prev_phys_block = NULL;
+	BaseType_t check_rc = htHeapCheckIntegrity();
+	TEST_ASSERT_EQUAL(htFAIL, check_rc);
+
+	/* 还原后恢复 htPASS，再篡改 PREV_FREE 标志测试标志失配检测。 */
+	hdr1->prev_phys_block = saved_prev;
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+	hdr1->size |= TLSF_BLOCK_PREV_FREE;
+	check_rc = htHeapCheckIntegrity();
+	TEST_ASSERT_EQUAL(htFAIL, check_rc);
+
+	/* 还原被篡改标志位并释放块，堆完整性恢复通过。 */
+	hdr1->size &= ~TLSF_BLOCK_PREV_FREE;
+	htPortFree(p1);
+	htPortFree(p0);
+	TEST_ASSERT_EQUAL(htPASS, htHeapCheckIntegrity());
+	TEST_ASSERT_EQUAL(0, uxCriticalNesting);
+}
+
+/**
  * @brief 套件入口：注册并顺序执行本文件全部用例。
  *
  * @return UnityEnd() 的返回值，即失败的用例数；0 表示全部通过。
@@ -549,5 +636,7 @@ int main(void)
 	RUN_TEST(test_allocator_rejects_forged_interior_header);
 	RUN_TEST(test_allocator_tracks_peak_usage);
 	RUN_TEST(test_allocator_relinks_successor_after_split);
+	RUN_TEST(test_heap_stats_reports_fragmentation_and_largest_block);
+	RUN_TEST(test_heap_integrity_detects_corrupted_header);
 	return UnityEnd();
 }

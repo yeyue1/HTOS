@@ -11,8 +11,8 @@ task_stack_fail_pct = 50
 task_stack_guard_bytes = 256
 
 [scan]
-include = ["kernel/*.c", "portable/**/*.c", "include/*.h"]
-exclude = ["lettershell/**", "Trace/**", "tests/**"]
+include = ["kernel/**/*.c", "kernel/include/*.h", "arch/**/*.c", "components/**/*.{c,h}"]
+exclude = ["third_party/**", "vendor/**", "tests/**"]
 
 [type_size_hints]
 htListItem_t = 20
