@@ -45,27 +45,23 @@
 #endif
 
 /**
- * @brief 任务函数非法返回后的兜底停机点。
- */
-static void prvPortTaskExitTrap(void)
-{
-	htPortDisableAllInterrupts();
-	for (;;) {
-	}
-}
-
-/**
  * @brief 构造 Cortex-M3 任务初始异常帧与软件保存寄存器帧（R4-R11）。
+ *
+ * @note 初始 LR 刻意置为 0x00000000U（ARM AAPCS 帧终止哨兵）：
+ *       1) 离线解码 CoreDump / SWD 在线回溯时 GDB 在任务入口处干净终止，不再出现邻近 Flash
+ *          函数的伪造帧或 `corrupt stack?` 告警；
+ *       2) 若任务函数违约返回，bx lr 将尝试跳转到 Thumb bit=0 的 0x00000000 立即触发
+ *          INVSTATE HardFault（交由 htFaultReport / mCoreDump 现场捕获），避免静默死循环吞掉 bug。
  */
 StackType_t *htPortInitialiseStack(StackType_t *pxTopOfStack, htPortTaskCode_t pxCode, void *pvParameters)
 {
 	/* Cortex-M 异常入口要求栈顶 8 字节对齐。 */
 	pxTopOfStack = (StackType_t *)((uintptr_t)pxTopOfStack & ~(uintptr_t)0x7U);
 
-	/* 硬件异常返回帧：xPSR(T=1)、PC(bit0=0)、LR、R12、R3-R0。 */
+	/* 硬件异常返回帧：xPSR(T=1)、PC(bit0=0)、LR=0(回溯终止/非法返回触发Fault)、R12、R3-R0。 */
 	*(--pxTopOfStack) = 0x01000000U;
 	*(--pxTopOfStack) = ((uint32_t)(uintptr_t)pxCode) & ~(uint32_t)0x1U;
-	*(--pxTopOfStack) = (uint32_t)(uintptr_t)prvPortTaskExitTrap;
+	*(--pxTopOfStack) = 0x00000000U; /* LR */
 	*(--pxTopOfStack) = 0U; /* R12 */
 	*(--pxTopOfStack) = 0U; /* R3 */
 	*(--pxTopOfStack) = 0U; /* R2 */

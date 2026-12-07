@@ -16,7 +16,7 @@
 
 #include "stm32f1xx_hal.h"
 #include "htconfig.h"
-#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
 #include "htscheduler.h"
 #include "htsemaphore.h"
 #endif
@@ -97,7 +97,7 @@ static volatile uint32_t s_rx_head = 0U;
 static volatile uint32_t s_rx_tail = 0U;
 #endif
 
-#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
 static htQUEUE_t s_console_tx_mutex_buf;
 static SemaphoreHandle_t s_console_tx_mutex = NULL;
 
@@ -287,7 +287,7 @@ void board_console_init(void)
 	BOARD_CONSOLE_UART->CR1 |= USART_CR1_RXNEIE;
 #endif
 
-#if (BOARD_CONSOLE_ASYNC_TX == 0) && (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
 	s_console_tx_mutex = htSemaphoreCreateRecursiveMutexStatic(&s_console_tx_mutex_buf);
 #endif
 }
@@ -307,6 +307,17 @@ static void prv_console_tx(const char *text, uint32_t length)
 	if ((text == NULL) || (length == 0U)) {
 		return;
 	}
+
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	uint8_t locked = 0U;
+
+	if (prv_console_can_lock() != 0U) {
+		if (htSemaphoreTakeRecursive(s_console_tx_mutex, (TickType_t)BOARD_CONSOLE_TX_TIMEOUT_MS) != htPASS) {
+			return;
+		}
+		locked = 1U;
+	}
+#endif
 
 #if (BOARD_CONSOLE_ASYNC_TX == 1)
 	for (uint32_t index = 0U; index < length; index++) {
@@ -331,16 +342,6 @@ static void prv_console_tx(const char *text, uint32_t length)
 #else
 	uint32_t attempt;
 	HAL_StatusTypeDef status = HAL_BUSY;
-#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
-	uint8_t locked = 0U;
-
-	if (prv_console_can_lock() != 0U) {
-		if (htSemaphoreTakeRecursive(s_console_tx_mutex, (TickType_t)BOARD_CONSOLE_TX_TIMEOUT_MS) != htPASS) {
-			return;
-		}
-		locked = 1U;
-	}
-#endif
 
 	/* RS485 是半双工：先使能驱动器，发完再把总线放开，让适配器有机会回话。
 	   HAL_UART_Transmit() 是在 TC 之后才返回的，也就是最后一个停止位已经移出
@@ -359,12 +360,31 @@ static void prv_console_tx(const char *text, uint32_t length)
 	if (status != HAL_BUSY) {
 		HAL_GPIO_WritePin(BOARD_CONSOLE_DE_GPIO_PORT, BOARD_CONSOLE_DE_PIN, GPIO_PIN_RESET);
 	}
+#endif
 
 #if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
 	if (locked != 0U) {
 		(void)htSemaphoreGiveRecursive(s_console_tx_mutex);
 	}
 #endif
+}
+
+void board_console_lock(void)
+{
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	if (prv_console_can_lock() != 0U) {
+		(void)htSemaphoreTakeRecursive(s_console_tx_mutex, (TickType_t)BOARD_CONSOLE_TX_TIMEOUT_MS);
+	}
+#endif
+}
+
+void board_console_unlock(void)
+{
+#if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	if ((prv_console_can_lock() != 0U) &&
+			(htSemaphoreGetMutexHolder(s_console_tx_mutex) == htTaskGetCurrentTaskHandle())) {
+		(void)htSemaphoreGiveRecursive(s_console_tx_mutex);
+	}
 #endif
 }
 

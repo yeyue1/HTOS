@@ -617,19 +617,19 @@ static block_header_t *tlsf_block_split(block_header_t *block, size_t size)
 /**
  * @brief 把物理上紧随 prev 的块 block 并入 prev，只调整块头、不搬移数据。
  *
- * @param[in,out] prev 合并后保留的块（尺寸会变大）。
- * @param[in] block 被并入的块（其块头随合并作废）。
- * @return 合并后的块头指针，即 prev。
+ * @param[in,out] first 合并后保留的块（尺寸会变大）。
+ * @param[in] second 被并入的块（其块头随合并作废）。
+ * @return 合并后的块头指针，即 first。
  *
  * 合并方式是“把被并块的大小累加给前块，然后重连物理后继”：块头原地不动，
  * 因此已归还的用户区数据不会移动，后继块的前驱指针也能正确更新。
  * @note 调用前被并块必须已从空闲链表摘下，否则链表里会留下指向“已消失块头”的节点。
  */
-static block_header_t *tlsf_block_absorb(block_header_t *prev, block_header_t *block)
+static block_header_t *tlsf_block_absorb(block_header_t *first, block_header_t *second)
 {
-	prev->size += tlsf_block_size(block);
-	tlsf_block_link_next(prev);
-	return prev;
+	first->size += tlsf_block_size(second);
+	tlsf_block_link_next(first);
+	return first;
 }
 
 /**

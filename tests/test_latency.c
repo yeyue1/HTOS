@@ -239,6 +239,17 @@ static void test_latency_64bit_totals_do_not_overflow(void)
 	TEST_ASSERT(xSnapshot.ullTickTotalCycles == (3ULL * 0x80000000ULL));
 }
 
+static void test_latency_average_us_handles_zero_and_64bit(void)
+{
+	TEST_ASSERT_EQUAL(0U, htLatencyAverageUs(1000ULL, 0U));
+	TEST_ASSERT_EQUAL(2U, htLatencyAverageUs((uint64_t)(2U * HT_LATENCY_CYCLES_PER_US) * 5U, 5U));
+
+	/* Exceeds UINT32_MAX so shift-down path executes without __udivmoddi4. */
+	const uint64_t ullPerSample = (uint64_t)(10U * HT_LATENCY_CYCLES_PER_US);
+	const uint32_t ulSamples = 10000000U;
+	TEST_ASSERT_EQUAL(10U, htLatencyAverageUs(ullPerSample * (uint64_t)ulSamples, ulSamples));
+}
+
 int main(void)
 {
 	UnityBegin("test_latency.c");
@@ -264,6 +275,8 @@ int main(void)
 	RUN_TEST(test_latency_cycles_to_us_rounds);
 	setup();
 	RUN_TEST(test_latency_64bit_totals_do_not_overflow);
+	setup();
+	RUN_TEST(test_latency_average_us_handles_zero_and_64bit);
 
 	return UnityEnd();
 }

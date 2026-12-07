@@ -22,7 +22,7 @@ static void *prvPoolPopLocked(htPool_t *pxPool)
 	}
 
 	void *pvNext = NULL;
-	memcpy(&pvNext, pvBlock, sizeof(pvNext));
+	memcpy((void *)&pvNext, pvBlock, sizeof(pvNext));
 	pxPool->pvFreeList = pvNext;
 	pxPool->uxFreeBlocks--;
 	if (pxPool->uxFreeBlocks < pxPool->uxMinFreeBlocks) {
@@ -46,7 +46,7 @@ static BaseType_t prvPoolPushLocked(htPool_t *pxPool, void *pvBlock)
 	}
 
 	void *pvHead = pxPool->pvFreeList;
-	memcpy(pvBlock, &pvHead, sizeof(pvHead));
+	memcpy(pvBlock, (const void *)&pvHead, sizeof(pvHead));
 	pxPool->pvFreeList = pvBlock;
 	pxPool->uxFreeBlocks++;
 	return htPASS;
@@ -90,7 +90,7 @@ BaseType_t htPoolInit(htPool_t *pxPool, void *pvStorage, size_t uxStorageSize, s
 	void *pvNext = NULL;
 	for (size_t uxIdx = uxBlockCount; uxIdx > 0U; uxIdx--) {
 		uint8_t *pucBlock = pucStart + ((uxIdx - 1U) * uxAlignedBlockSize);
-		memcpy(pucBlock, &pvNext, sizeof(pvNext));
+		memcpy(pucBlock, (const void *)&pvNext, sizeof(pvNext));
 		pvNext = pucBlock;
 	}
 	pxPool->pvFreeList = pvNext;

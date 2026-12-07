@@ -136,16 +136,24 @@ QueueHandle_t htQueueCreateStatic(
  * @note 本函数不唤醒任务，唤醒动作由调用者在临界区内另行完成。
  * @note 写指针越过 pcTail 后绕回 pcHead，形成环形缓冲。
  */
-static void prvCopyDataToQueue(htQUEUE_t *pxQueue, const void *pvItemToQueue)
+static void prvCopyDataToQueue(htQUEUE_t *pxQueue, const void *pvItemToQueue, BaseType_t xToFront)
 {
 	if (pxQueue->uxItemSize > 0U) {
-		/* 队列形态：按 uxItemSize 把消息拷到写指针处。 */
-		memcpy((void *)pxQueue->pcWriteTo, pvItemToQueue, pxQueue->uxItemSize);
-
-		/* 推进写指针；越过尾部就绕回头部。 */
-		pxQueue->pcWriteTo += pxQueue->uxItemSize;
-		if (pxQueue->pcWriteTo >= pxQueue->u.xQueue.pcTail) {
-			pxQueue->pcWriteTo = pxQueue->pcHead;
+		if (xToFront == htFALSE) {
+			/* 队列尾部写入：按 uxItemSize 把消息拷到写指针处并推进。 */
+			memcpy((void *)pxQueue->pcWriteTo, pvItemToQueue, pxQueue->uxItemSize);
+			pxQueue->pcWriteTo += pxQueue->uxItemSize;
+			if (pxQueue->pcWriteTo >= pxQueue->u.xQueue.pcTail) {
+				pxQueue->pcWriteTo = pxQueue->pcHead;
+			}
+		} else {
+			/* 队列头部插队：先将读指针回退一格，再将消息拷贝到新队头。 */
+			if (pxQueue->u.xQueue.pcReadFrom <= pxQueue->pcHead) {
+				pxQueue->u.xQueue.pcReadFrom = pxQueue->u.xQueue.pcTail - pxQueue->uxItemSize;
+			} else {
+				pxQueue->u.xQueue.pcReadFrom -= pxQueue->uxItemSize;
+			}
+			memcpy((void *)pxQueue->u.xQueue.pcReadFrom, pvItemToQueue, pxQueue->uxItemSize);
 		}
 	}
 
@@ -269,7 +277,7 @@ static htTCB_t *prvQueueSetNotify(htQUEUE_t *pxQueue)
 	/* 不是成员、或恰好是集合自己（集合不会再进别的集合）都直接跳过。 */
 	if (pxSet != NULL && pxSet != pxQueue && pxSet->uxMessagesWaiting < pxSet->uxLength) {
 		QueueSetMemberHandle_t xMember = pxQueue;
-		prvCopyDataToQueue(pxSet, (const void *)&xMember);
+		prvCopyDataToQueue(pxSet, (const void *)&xMember, htFALSE);
 		pxUnblocked = prvUnblockFirstTask(&(pxSet->xTasksWaitingToReceive));
 	}
 
@@ -292,7 +300,8 @@ static BaseType_t prvShouldYieldForUnblocked(const htTCB_t *pxUnblocked)
 	return htFALSE;
 }
 
-BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait)
+static BaseType_t prvQueueGenericSend(
+		QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait, BaseType_t xToFront)
 {
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xQueue;
 	const TickType_t xStartTime = xTickCount;
@@ -308,7 +317,7 @@ BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType
 		/* 队列未满：拷入消息，再从等待接收链表中唤醒一个任务。 */
 		if (pxQueue->uxMessagesWaiting < pxQueue->uxLength) {
 			BaseType_t xYieldRequired = htFALSE;
-			prvCopyDataToQueue(pxQueue, pvItemToQueue);
+			prvCopyDataToQueue(pxQueue, pvItemToQueue, xToFront);
 #if (configUSE_QUEUE_SETS == 1)
 			/* 成员入队后先给集合投令牌，再唤醒本队列的接收者。 */
 			if (prvShouldYieldForUnblocked(prvQueueSetNotify(pxQueue)) == htTRUE) {
@@ -341,6 +350,16 @@ BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType
 			xRemainingTicks = xTicksToWait - xElapsed;
 		}
 	}
+}
+
+BaseType_t htQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait)
+{
+	return prvQueueGenericSend(xQueue, pvItemToQueue, xTicksToWait, htFALSE);
+}
+
+BaseType_t htQueueSendToFront(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait)
+{
+	return prvQueueGenericSend(xQueue, pvItemToQueue, xTicksToWait, htTRUE);
 }
 
 BaseType_t htQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait)
@@ -386,7 +405,8 @@ BaseType_t htQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTick
 	}
 }
 
-BaseType_t htQueueSendFromISR(QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken)
+static BaseType_t prvQueueGenericSendFromISR(
+		QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken, BaseType_t xToFront)
 {
 	BaseType_t xReturn = htFAIL;
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xQueue;
@@ -407,7 +427,7 @@ BaseType_t htQueueSendFromISR(QueueHandle_t xQueue, const void *pvItemToQueue, B
 	/* 还有空位才能入队；ISR 中不做任何等待。 */
 	if (pxQueue->uxMessagesWaiting < pxQueue->uxLength) {
 		/* 拷贝消息，并尝试唤醒一个等待接收的任务。 */
-		prvCopyDataToQueue(pxQueue, pvItemToQueue);
+		prvCopyDataToQueue(pxQueue, pvItemToQueue, xToFront);
 
 #if (configUSE_QUEUE_SETS == 1)
 		/* 成员入队也会唤醒阻塞在集合上的任务，两者取优先级更高的那个。 */
@@ -433,6 +453,17 @@ BaseType_t htQueueSendFromISR(QueueHandle_t xQueue, const void *pvItemToQueue, B
 
 	htExitCriticalFromISR(uxSavedStatus);
 	return xReturn;
+}
+
+BaseType_t htQueueSendFromISR(QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken)
+{
+	return prvQueueGenericSendFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken, htFALSE);
+}
+
+BaseType_t htQueueSendToFrontFromISR(
+		QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken)
+{
+	return prvQueueGenericSendFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken, htTRUE);
 }
 
 BaseType_t htQueueReceiveFromISR(QueueHandle_t xQueue, void *pvBuffer, BaseType_t *pxHigherPriorityTaskWoken)
@@ -518,6 +549,28 @@ UBaseType_t htQueueSpacesAvailable(QueueHandle_t xQueue)
 	return uxReturn;
 }
 
+static htTCB_t *prvQueueOverwriteLocked(htQUEUE_t *pxQueue, const void *pvItemToQueue)
+{
+	htTCB_t *pxWoken = NULL;
+
+	if (pxQueue->uxMessagesWaiting == 0U) {
+		prvCopyDataToQueue(pxQueue, pvItemToQueue, htFALSE);
+#if (configUSE_QUEUE_SETS == 1)
+		pxWoken = prvQueueSetNotify(pxQueue);
+#endif
+		htTCB_t *pxRxWoken = prvUnblockFirstTask(&(pxQueue->xTasksWaitingToReceive));
+		if (pxRxWoken != NULL && (pxWoken == NULL || pxRxWoken->uxPriority > pxWoken->uxPriority)) {
+			pxWoken = pxRxWoken;
+		}
+	} else {
+		memcpy(pxQueue->pcHead, pvItemToQueue, pxQueue->uxItemSize);
+		pxQueue->pcWriteTo = pxQueue->pcHead;
+		pxQueue->u.xQueue.pcReadFrom = pxQueue->pcHead;
+	}
+
+	return pxWoken;
+}
+
 /**
  * @brief 覆盖写：只对长度为 1 的数据队列有效，已有数据时直接覆盖旧值。
  *
@@ -538,26 +591,37 @@ BaseType_t htQueueOverwrite(QueueHandle_t xQueue, const void *pvItemToQueue)
 	}
 
 	htEnterCritical();
-	if (pxQueue->uxMessagesWaiting == 0U) {
-		prvCopyDataToQueue(pxQueue, pvItemToQueue);
-#if (configUSE_QUEUE_SETS == 1)
-		if (prvShouldYieldForUnblocked(prvQueueSetNotify(pxQueue)) == htTRUE) {
-			xYieldRequired = htTRUE;
-		}
-#endif
-		if (prvShouldYieldForUnblocked(prvUnblockFirstTask(&(pxQueue->xTasksWaitingToReceive))) == htTRUE) {
-			xYieldRequired = htTRUE;
-		}
-	} else {
-		memcpy(pxQueue->pcHead, pvItemToQueue, pxQueue->uxItemSize);
-		pxQueue->pcWriteTo = pxQueue->pcHead;
-		pxQueue->u.xQueue.pcReadFrom = pxQueue->pcHead;
+	if (prvShouldYieldForUnblocked(prvQueueOverwriteLocked(pxQueue, pvItemToQueue)) == htTRUE) {
+		xYieldRequired = htTRUE;
 	}
 	htExitCritical();
 
 	if (xYieldRequired == htTRUE) {
 		htTaskYield();
 	}
+	return htPASS;
+}
+
+BaseType_t htQueueOverwriteFromISR(
+		QueueHandle_t xQueue, const void *pvItemToQueue, BaseType_t *pxHigherPriorityTaskWoken)
+{
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xQueue;
+
+	if (pxHigherPriorityTaskWoken != NULL) {
+		*pxHigherPriorityTaskWoken = htFALSE;
+	}
+	if (pxQueue == NULL || pvItemToQueue == NULL || pxQueue->uxLength != 1U || pxQueue->uxItemSize == 0U) {
+		return htFAIL;
+	}
+
+	const UBaseType_t uxSavedStatus = htEnterCriticalFromISR();
+	htTCB_t *pxWoken = prvQueueOverwriteLocked(pxQueue, pvItemToQueue);
+	if (pxWoken != NULL && (pxCurrentTCB == NULL || pxWoken->uxPriority > pxCurrentTCB->uxPriority) &&
+			pxHigherPriorityTaskWoken != NULL) {
+		*pxHigherPriorityTaskWoken = htTRUE;
+	}
+	htExitCriticalFromISR(uxSavedStatus);
+
 	return htPASS;
 }
 
@@ -690,6 +754,27 @@ BaseType_t htQueuePeek(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksTo
 	}
 }
 
+BaseType_t htQueuePeekFromISR(QueueHandle_t xQueue, void *pvBuffer)
+{
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xQueue;
+	BaseType_t xReturn = htFAIL;
+
+	if (pxQueue == NULL || (pxQueue->uxItemSize != 0U && pvBuffer == NULL)) {
+		return htFAIL;
+	}
+
+	const UBaseType_t uxSavedStatus = htEnterCriticalFromISR();
+	if (pxQueue->uxMessagesWaiting > 0U) {
+		if (pxQueue->uxItemSize != 0U) {
+			memcpy(pvBuffer, (void *)pxQueue->u.xQueue.pcReadFrom, pxQueue->uxItemSize);
+		}
+		xReturn = htPASS;
+	}
+	htExitCriticalFromISR(uxSavedStatus);
+
+	return xReturn;
+}
+
 #if (configUSE_QUEUE_SETS == 1)
 /**
  * @brief 创建一个队列集。
@@ -778,8 +863,8 @@ BaseType_t htQueueAddToSet(QueueSetMemberHandle_t xQueueOrSemaphore, QueueSetHan
 
 	htEnterCritical();
 	if ((pxSet->ucIsQueueSet != 0U) && (pxMember->ucIsQueueSet == 0U) &&
-			(pxMember->ucQueueType != htQUEUE_TYPE_RECURSIVE_MUTEX) && (pxMember->pxQueueSetContainer == NULL) &&
-			(pxMember->uxMessagesWaiting == 0U)) {
+			(pxMember->ucQueueType != htQUEUE_TYPE_MUTEX) && (pxMember->ucQueueType != htQUEUE_TYPE_RECURSIVE_MUTEX) &&
+			(pxMember->pxQueueSetContainer == NULL) && (pxMember->uxMessagesWaiting == 0U)) {
 		pxMember->pxQueueSetContainer = pxSet;
 		pxSet->uxQueueSetMembers++;
 		xReturn = htPASS;

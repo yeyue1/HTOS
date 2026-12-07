@@ -18,6 +18,10 @@
 
 /** 累计漏期次数，只为诊断服务。 */
 static volatile uint32_t s_ulDeadlineMisses = 0U;
+/** O(1) 滴答快路径缓存：当前活跃未漏期任务的最早死期及有效性标记。 */
+static TickType_t s_xEarliestActiveDeadline = 0U;
+static BaseType_t s_xEarliestDeadlineValid = htFALSE;
+static UBaseType_t s_uxActiveDeadlineTasks = 0U;
 
 /**
  * @brief 新任务刚创建时的初始化：还没有登记死期。
@@ -47,6 +51,9 @@ static void prvEdfInitialise(void)
 	htListItem_t *pxItem = htListGetHead(&pxAllocatedTasksList);
 
 	s_ulDeadlineMisses = 0U;
+	s_xEarliestActiveDeadline = 0U;
+	s_xEarliestDeadlineValid = htFALSE;
+	s_uxActiveDeadlineTasks = 0U;
 
 	for (UBaseType_t uxIndex = 0U; (uxIndex < uxCount) && (pxItem != NULL); uxIndex++) {
 		prvEdfResetTask((htTCB_t *)htListGetItemOwner(pxItem));
@@ -125,25 +132,64 @@ static void prvEdfCheckTaskMiss(htTCB_t *pxTask)
 	}
 }
 
+static void prvEdfTaskEnqueued(htTCB_t *pxTask)
+{
+	if (pxTask != NULL && pxTask->ucHasDeadline != 0U) {
+		s_xEarliestDeadlineValid = htFALSE;
+	}
+}
+
 /**
- * @brief 滴答记账：检查当前任务以及所有就绪态带死期任务是否错过死期。
+ * @brief 滴答记账：O(1) 快路径跳过未到期 tick；仅在最早死期到期或缓存失效时全表扫描。
  */
 static void prvEdfTick(htTCB_t *pxCurrent)
 {
+	if (s_xEarliestDeadlineValid == htTRUE &&
+			(s_uxActiveDeadlineTasks == 0U || (int32_t)(s_xEarliestActiveDeadline - xTickCount) >= 0)) {
+		if (pxCurrent == NULL || pxCurrent->ucHasDeadline == 0U || pxCurrent->ucDeadlineMissed != 0U ||
+				(int32_t)(pxCurrent->ulDeadline - xTickCount) >= 0) {
+			return;
+		}
+	}
+
 	UBaseType_t uxCount = htListGetCurrentNumberOfItems(&pxAllocatedTasksList);
 	htListItem_t *pxItem = htListGetHead(&pxAllocatedTasksList);
+	UBaseType_t uxActive = 0U;
+	TickType_t xEarliest = 0U;
+	BaseType_t xSeenCurrent = htFALSE;
 
 	for (UBaseType_t uxIndex = 0U; (uxIndex < uxCount) && (pxItem != NULL); uxIndex++) {
 		htTCB_t *pxTask = (htTCB_t *)htListGetItemOwner(pxItem);
+		if (pxTask == pxCurrent) {
+			xSeenCurrent = htTRUE;
+		}
 		if (pxTask != NULL && (pxTask == pxCurrent || pxTask->uxTaskState == HT_TASK_READY ||
 									  pxTask->uxTaskState == HT_TASK_RUNNING)) {
 			prvEdfCheckTaskMiss(pxTask);
+			if (pxTask->ucHasDeadline != 0U && pxTask->ucDeadlineMissed == 0U) {
+				if (uxActive == 0U || (int32_t)(pxTask->ulDeadline - xEarliest) < 0) {
+					xEarliest = pxTask->ulDeadline;
+				}
+				uxActive++;
+			}
 		}
 		pxItem = htListGetNext(pxItem);
 	}
 
-	/* 兜底：若调用方测试未将 pxCurrent 挂进 pxAllocatedTasksList，仍确保检查它。 */
-	prvEdfCheckTaskMiss(pxCurrent);
+	/* 兜底：若调用方测试未将 pxCurrent 挂进 pxAllocatedTasksList，仍确保检查并缓存它。 */
+	if (xSeenCurrent == htFALSE && pxCurrent != NULL) {
+		prvEdfCheckTaskMiss(pxCurrent);
+		if (pxCurrent->ucHasDeadline != 0U && pxCurrent->ucDeadlineMissed == 0U) {
+			if (uxActive == 0U || (int32_t)(pxCurrent->ulDeadline - xEarliest) < 0) {
+				xEarliest = pxCurrent->ulDeadline;
+			}
+			uxActive++;
+		}
+	}
+
+	s_uxActiveDeadlineTasks = uxActive;
+	s_xEarliestActiveDeadline = xEarliest;
+	s_xEarliestDeadlineValid = htTRUE;
 }
 
 static BaseType_t prvEdfUpdateDeadline(TaskHandle_t xTask, TickType_t xDeadline, uint8_t ucHasDeadline)
@@ -160,6 +206,7 @@ static BaseType_t prvEdfUpdateDeadline(TaskHandle_t xTask, TickType_t xDeadline,
 	pxTask->ulDeadline = xDeadline;
 	pxTask->ucHasDeadline = ucHasDeadline;
 	pxTask->ucDeadlineMissed = 0U;
+	s_xEarliestDeadlineValid = htFALSE;
 	if (htSchedulerIsStarted() == htTRUE && htSchedGetPolicy() == &htSchedPolicyEdf &&
 			prvEdfShouldPreempt(pxCurrentTCB) == htTRUE) {
 		xYieldRequired = htTRUE;
@@ -207,7 +254,7 @@ const htSchedPolicy_t htSchedPolicyEdf = {
 		prvEdfTick, /* vTick */
 		prvEdfSelectNext, /* pxSelectNext */
 		prvEdfShouldPreempt, /* xShouldPreempt */
-		NULL, /* vTaskEnqueued */
+		prvEdfTaskEnqueued, /* vTaskEnqueued */
 };
 
 #endif /* configUSE_SCHED_POLICY_EDF */

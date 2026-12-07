@@ -133,6 +133,13 @@ void board_console_write(const char *text, uint32_t length);
  */
 void board_console_write_panic(const char *text, uint32_t length);
 
+/**
+ * @brief 获取/释放控制台传输递归互斥锁，用于多行命令输出期间避免日志穿插。
+ * @note 在调度器未启动、中断或临界区上下文调用时安全退化为空操作。
+ */
+void board_console_lock(void);
+void board_console_unlock(void);
+
 #if (BOARD_CONSOLE_RX_ENABLE == 1)
 /**
  * @brief 从控制台接收环形缓冲区非阻塞读取最多 max_len 字节。

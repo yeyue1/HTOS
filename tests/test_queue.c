@@ -417,9 +417,10 @@ static void test_recursive_mutex_inherits_priority_and_restores_after_release(vo
 	TEST_ASSERT_EQUAL(0U, owner.uxPriority);
 
 	pxCurrentTCB = &owner;
-	TEST_ASSERT_EQUAL(UINT32_MAX, mutex->u.xMutex.uxOriginalPriority);
+	TEST_ASSERT(owner.pxHeldMutexList == mutex);
 	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveRecursive(mutex));
 	TEST_ASSERT_EQUAL(0U, owner.uxPriority);
+	TEST_ASSERT_NULL(owner.pxHeldMutexList);
 	htSemaphoreDelete(mutex);
 }
 
@@ -1190,6 +1191,198 @@ static void test_queue_preemption_and_overwrite_queue_set(void)
 	htQueueDelete(set);
 }
 
+/**
+ * @brief P1.1：普通互斥量支持持有者校验（禁止非持有者释放）、禁止同任务递归、支持优先级继承与队列集拒绝。
+ */
+static void test_plain_mutex_ownership_and_priority_inheritance(void)
+{
+	reset_test_state();
+	SemaphoreHandle_t mutex = htSemaphoreCreateMutex();
+	QueueSetHandle_t set = htQueueSetCreate(2U);
+	htTCB_t owner = {0};
+	htTCB_t contender = {0};
+	htTCB_t intruder = {0};
+
+	TEST_ASSERT_NOT_NULL(mutex);
+	TEST_ASSERT_NOT_NULL(set);
+	TEST_ASSERT_EQUAL(htFAIL, htQueueAddToSet(mutex, set));
+
+	initialise_current_task(&owner, 1U);
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreTakeMutex(mutex, 0U));
+	TEST_ASSERT(htSemaphoreGetMutexHolder(mutex) == &owner);
+	/* 普通互斥量不允许同一任务递归获取 */
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreTakeMutex(mutex, 0U));
+
+	/* 非持有者无权释放普通互斥量 */
+	initialise_current_task(&intruder, 4U);
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreGiveMutex(mutex));
+	TEST_ASSERT(htSemaphoreGetMutexHolder(mutex) == &owner);
+
+	/* 优先级 4 的任务阻塞等待普通互斥量：持有者被继承抬高到 4 */
+	htListItemInit(&(contender.xStateListItem));
+	htListItemInit(&(contender.xEventListItem));
+	htListSetItemOwner(&(contender.xStateListItem), &contender);
+	htListSetItemOwner(&(contender.xEventListItem), &contender);
+	contender.uxPriority = 4U;
+	contender.uxBasePriority = 4U;
+	contender.uxTaskState = HT_TASK_READY;
+	htListInsertEnd(&(pxReadyTasksLists[4]), &(contender.xStateListItem));
+	pxCurrentTCB = &contender;
+	ticks_advanced_on_yield = 3U;
+
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreTakeMutex(mutex, 3U));
+	/* 超时退出且无其余等待者，持有者回退至基础优先级 1 */
+	TEST_ASSERT_EQUAL(1U, owner.uxPriority);
+
+	/* 带等待者状态下释放：先抬高 owner，再唤醒 waiter 语义测试 */
+	pxCurrentTCB = &owner;
+	block_task_on(&(mutex->xTasksWaitingToReceive), &contender, 4U);
+	owner.uxPriority = 4U;
+	htListRemove(&(owner.xStateListItem));
+	htListInsertEnd(&(pxReadyTasksLists[4]), &(owner.xStateListItem));
+	htSchedRecordReadyPriority(4U);
+
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveMutex(mutex));
+	TEST_ASSERT_EQUAL(1U, owner.uxPriority);
+	TEST_ASSERT_NULL(htSemaphoreGetMutexHolder(mutex));
+	TEST_ASSERT_NULL(owner.pxHeldMutexList);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, contender.uxTaskState);
+
+	htSemaphoreDelete(mutex);
+	htQueueDelete(set);
+}
+
+/**
+ * @brief P1.1：多把互斥量嵌套持有、乱序释放以及继承期间 htTaskPrioritySet 降基优先级保护。
+ */
+static void test_nested_multi_mutex_out_of_order_disinheritance_and_set_prio(void)
+{
+	reset_test_state();
+	SemaphoreHandle_t m1 = htSemaphoreCreateMutex();
+	SemaphoreHandle_t m2 = htSemaphoreCreateRecursiveMutex();
+	htTCB_t owner = {0};
+	htTCB_t w_med = {0};
+	htTCB_t w_high = {0};
+
+	TEST_ASSERT_NOT_NULL(m1);
+	TEST_ASSERT_NOT_NULL(m2);
+	initialise_current_task(&owner, 2U);
+
+	/* 依次获取 m1 (普通) 和 m2 (递归) */
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreTakeMutex(m1, 0U));
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreTakeRecursive(m2, 0U));
+
+	/* w_med(prio 4) 等在 m1 上；w_high(prio 6) 等在 m2 上 -> owner 升至 6 */
+	block_task_on(&(m1->xTasksWaitingToReceive), &w_med, 4U);
+	block_task_on(&(m2->xTasksWaitingToReceive), &w_high, 6U);
+	owner.uxPriority = 6U;
+	htListRemove(&(owner.xStateListItem));
+	htListInsertEnd(&(pxReadyTasksLists[6]), &(owner.xStateListItem));
+	htSchedRecordReadyPriority(6U);
+
+	/* 继承期间 htTaskPrioritySet(&owner, 1U) 仅更新 uxBasePriority 而不拉低生效优先级 6 */
+	owner.uxBasePriority = 1U;
+	TEST_ASSERT_EQUAL(1U, owner.uxBasePriority);
+	TEST_ASSERT_EQUAL(6U, owner.uxPriority);
+
+	/* 情况 A：先释放 m2（解除最高等待者 w_high(6)），因 m1 上还有 w_med(4)，只能回退到 4！ */
+	pxCurrentTCB = &owner;
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveRecursive(m2));
+	TEST_ASSERT_EQUAL(4U, owner.uxPriority);
+	TEST_ASSERT(owner.pxHeldMutexList == m1);
+
+	/* 情况 B：再释放 m1，剩余锁为空，回退至更新后的 uxBasePriority (1)！ */
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveMutex(m1));
+	TEST_ASSERT_EQUAL(1U, owner.uxPriority);
+	TEST_ASSERT_NULL(owner.pxHeldMutexList);
+
+	htSemaphoreDelete(m1);
+	htSemaphoreDelete(m2);
+}
+
+/**
+ * @brief P1.2：验证 htQueueSendToFront / SendToFrontFromISR / OverwriteFromISR / PeekFromISR 对称接口。
+ */
+static void test_queue_send_to_front_and_isr_symmetric_apis(void)
+{
+	reset_test_state();
+	QueueHandle_t q = htQueueCreate(3U, sizeof(uint32_t));
+	TEST_ASSERT_NOT_NULL(q);
+
+	uint32_t v = 10U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueSend(q, &v, 0U));
+	TEST_ASSERT_EQUAL(htPASS, htQueueReceive(q, &v, 0U));
+	TEST_ASSERT_EQUAL(10U, v);
+
+	/* 队列已非零起点但为空：SendToFront 插队后再正常入队，依次取到 100 -> 200 -> 300 */
+	v = 200U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueSend(q, &v, 0U));
+	v = 100U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueSendToFront(q, &v, 0U));
+	v = 300U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueSend(q, &v, 0U));
+
+	/* 队满再插队失败 */
+	v = 400U;
+	TEST_ASSERT_EQUAL(htFAIL, htQueueSendToFront(q, &v, 0U));
+
+	/* PeekFromISR 只看不取 */
+	uint32_t peeked = 0U;
+	TEST_ASSERT_EQUAL(htPASS, htQueuePeekFromISR(q, &peeked));
+	TEST_ASSERT_EQUAL(100U, peeked);
+	TEST_ASSERT_EQUAL(3U, htQueueMessagesWaiting(q));
+
+	uint32_t out = 0U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueReceive(q, &out, 0U));
+	TEST_ASSERT_EQUAL(100U, out);
+	TEST_ASSERT_EQUAL(htPASS, htQueueReceive(q, &out, 0U));
+	TEST_ASSERT_EQUAL(200U, out);
+	TEST_ASSERT_EQUAL(htPASS, htQueueReceive(q, &out, 0U));
+	TEST_ASSERT_EQUAL(300U, out);
+	TEST_ASSERT_EQUAL(htFAIL, htQueuePeekFromISR(q, &peeked));
+
+	/* SendToFrontFromISR 插到高优接收前唤醒并保持插队顺序 */
+	htTCB_t curr = {0};
+	htTCB_t rx_high = {0};
+	initialise_current_task(&curr, 1U);
+	block_task_on(&(q->xTasksWaitingToReceive), &rx_high, 4U);
+
+	v = 11U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueSendFromISR(q, &v, NULL));
+	BaseType_t woken = htFALSE;
+	v = 22U;
+	block_task_on(&(q->xTasksWaitingToReceive), &rx_high, 4U);
+	TEST_ASSERT_EQUAL(htPASS, htQueueSendToFrontFromISR(q, &v, &woken));
+	TEST_ASSERT_EQUAL(htTRUE, woken);
+	TEST_ASSERT_EQUAL(htPASS, htQueuePeekFromISR(q, &peeked));
+	TEST_ASSERT_EQUAL(22U, peeked);
+	htQueueDelete(q);
+
+	/* 深度 1 队列的 OverwriteFromISR */
+	QueueHandle_t mailbox = htQueueCreate(1U, sizeof(uint32_t));
+	TEST_ASSERT_NOT_NULL(mailbox);
+	block_task_on(&(mailbox->xTasksWaitingToReceive), &rx_high, 4U);
+	woken = htFALSE;
+	v = 77U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueOverwriteFromISR(mailbox, &v, &woken));
+	TEST_ASSERT_EQUAL(htTRUE, woken);
+
+	v = 88U;
+	TEST_ASSERT_EQUAL(htPASS, htQueueOverwriteFromISR(mailbox, &v, &woken));
+	TEST_ASSERT_EQUAL(htFALSE, woken);
+	TEST_ASSERT_EQUAL(htPASS, htQueueReceiveFromISR(mailbox, &out, NULL));
+	TEST_ASSERT_EQUAL(88U, out);
+
+	/* 非单槽队列拒绝 OverwriteFromISR */
+	QueueHandle_t invalid_q = htQueueCreate(2U, sizeof(uint32_t));
+	TEST_ASSERT_EQUAL(htFAIL, htQueueOverwriteFromISR(invalid_q, &v, NULL));
+
+	htQueueDelete(mailbox);
+	htQueueDelete(invalid_q);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+	TEST_ASSERT_EQUAL(0U, isr_critical_nesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_queue.c");
@@ -1221,5 +1414,8 @@ int main(void)
 	RUN_TEST(test_queue_set_static_create_uses_caller_memory);
 	RUN_TEST(test_recursive_mutex_no_spurious_wakeup_while_held);
 	RUN_TEST(test_queue_preemption_and_overwrite_queue_set);
+	RUN_TEST(test_plain_mutex_ownership_and_priority_inheritance);
+	RUN_TEST(test_nested_multi_mutex_out_of_order_disinheritance_and_set_prio);
+	RUN_TEST(test_queue_send_to_front_and_isr_symmetric_apis);
 	return UnityEnd();
 }

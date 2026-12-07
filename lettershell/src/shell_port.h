@@ -29,6 +29,10 @@ uint16_t htShellPortRead(char *data, uint16_t len);
 /** @brief 弱符号 LED 控制钩子（state != 0 点亮，0 熄灭）。 */
 void htShellPortLedSet(int state);
 
+/** @brief 弱符号输出加锁/解锁钩子，防止命令行多段输出被周期日志穿插。 */
+void htShellPortLock(void);
+void htShellPortUnlock(void);
+
 /** @brief 初始化 LetterShell 实例，返回 0 表示成功。 */
 int shellPortInit(void);
 

@@ -178,6 +178,7 @@ option(HTOS_LATENCY_STATS "Compile the latency instrument and report it from the
 option(HTOS_USE_TIMERS "Compile software timer service (configUSE_TIMERS=1)" OFF)
 option(HTOS_USE_EVENT_GROUPS "Compile 24-bit event groups (configUSE_EVENT_GROUPS=1)" OFF)
 option(HTOS_USE_BLOCK_POOL "Compile deterministic fixed-size block pool (configUSE_BLOCK_POOL=1)" OFF)
+option(HTOS_USE_STREAM_BUFFERS "Compile SPSC stream and message buffers (configUSE_STREAM_BUFFERS=1)" OFF)
 option(HTOS_ASYNC_CONSOLE "Use interrupt-driven ring-buffered UART console TX (BOARD_CONSOLE_ASYNC_TX=1)" OFF)
 option(HTOS_USE_COREDUMP "Compile mCoreDump ELF fault-dump module (MCD_OS_HTOS=1)" OFF)
 option(HTOS_USE_SHELL "Compile LetterShell interactive CLI over USART3 (HTOS_USE_SHELL=1)" OFF)
@@ -207,6 +208,9 @@ endif()
 
 if(HTOS_USE_BLOCK_POOL)
   target_compile_definitions(htOS PRIVATE configUSE_BLOCK_POOL=1)
+endif()
+if(HTOS_USE_STREAM_BUFFERS)
+  target_compile_definitions(htOS PRIVATE configUSE_STREAM_BUFFERS=1)
 endif()
 
 if(HTOS_ASYNC_CONSOLE)

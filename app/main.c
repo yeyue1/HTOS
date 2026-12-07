@@ -256,29 +256,6 @@ static void prv_panic_report_hex(const char *key, uint32_t value, const char *su
 }
 
 #if (configUSE_LATENCY_STATS == 1)
-/**
- * @brief 把"总周期数 / 样本数"换算成平均微秒，样本数为 0 时返回 0。
- *
- * @param[in] ullTotalCycles 累计周期数（64 位防溢出）。
- * @param[in] ulCount        样本个数。
- * @return 平均耗时，四舍五入到微秒。
- */
-static uint32_t prv_average_us(uint64_t ullTotalCycles, uint32_t ulCount)
-{
-	if (ulCount == 0U) {
-		return 0U;
-	}
-
-	/* 等比右移至 32 位再做单指令 UDIV，避免链接 libgcc 的 __udivmoddi4（节省 ~754 B Flash）。 */
-	while (ullTotalCycles > (uint64_t)UINT32_MAX) {
-		ullTotalCycles >>= 1U;
-		ulCount >>= 1U;
-		if (ulCount == 0U) {
-			return htLatencyCyclesToUs(UINT32_MAX);
-		}
-	}
-	return htLatencyCyclesToUs((uint32_t)ullTotalCycles / ulCount);
-}
 #endif
 
 /* -------------------------------------------------------------------------- */
@@ -414,6 +391,16 @@ void htShellPortLedSet(int state)
 	board_led_set((uint8_t)(state != 0));
 }
 
+void htShellPortLock(void)
+{
+	board_console_lock();
+}
+
+void htShellPortUnlock(void)
+{
+	board_console_unlock();
+}
+
 void board_console_rx_isr_hook(void)
 {
 	shellPortNotifyRxFromISR();
@@ -503,7 +490,7 @@ static void prv_logger_task(void *param)
 			cursor = prv_str(cursor, "us caller=0x");
 			cursor = prv_hex(cursor, xSnapshot.ulCriticalCaller);
 			cursor = prv_str(cursor, " avg=");
-			cursor = prv_u32(cursor, prv_average_us(xSnapshot.ullCriticalTotalCycles, xSnapshot.ulCriticalCount));
+			cursor = prv_u32(cursor, htLatencyAverageUs(xSnapshot.ullCriticalTotalCycles, xSnapshot.ulCriticalCount));
 			cursor = prv_str(cursor, "us n=");
 			cursor = prv_u32(cursor, xSnapshot.ulCriticalCount);
 			cursor = prv_str(cursor, " over64=");
@@ -511,7 +498,7 @@ static void prv_logger_task(void *param)
 			cursor = prv_str(cursor, " tick max=");
 			cursor = prv_u32(cursor, htLatencyCyclesToUs(xSnapshot.ulTickMaxCycles));
 			cursor = prv_str(cursor, "us avg=");
-			cursor = prv_u32(cursor, prv_average_us(xSnapshot.ullTickTotalCycles, xSnapshot.ulTickCount));
+			cursor = prv_u32(cursor, htLatencyAverageUs(xSnapshot.ullTickTotalCycles, xSnapshot.ulTickCount));
 			cursor = prv_str(cursor, "us\r\n");
 
 			board_console_write(line, (uint32_t)(cursor - line));

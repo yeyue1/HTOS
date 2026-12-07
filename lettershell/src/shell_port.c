@@ -60,6 +60,10 @@ __attribute__((weak)) void htShellPortLedSet(int state)
 	(void)state;
 }
 
+__attribute__((weak)) void htShellPortLock(void) {}
+
+__attribute__((weak)) void htShellPortUnlock(void) {}
+
 /* -------------------------------------------------------------------------- */
 /* LetterShell 读写适配器                                                     */
 /* -------------------------------------------------------------------------- */
@@ -78,6 +82,20 @@ static signed short prv_shell_write_adapter(char *data, unsigned short len)
 		return 0;
 	}
 	return (signed short)htShellPortWrite(data, (uint16_t)len);
+}
+
+static int prv_shell_lock_adapter(Shell *shell)
+{
+	(void)shell;
+	htShellPortLock();
+	return 0;
+}
+
+static int prv_shell_unlock_adapter(Shell *shell)
+{
+	(void)shell;
+	htShellPortUnlock();
+	return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -133,6 +151,10 @@ int shellPortInit(void)
 {
 	s_shell.write = prv_shell_write_adapter;
 	s_shell.read = prv_shell_read_adapter;
+#if SHELL_USING_LOCK == 1
+	s_shell.lock = prv_shell_lock_adapter;
+	s_shell.unlock = prv_shell_unlock_adapter;
+#endif
 	shellInit(&s_shell, s_shell_buffer, (unsigned short)sizeof(s_shell_buffer));
 	return 0;
 }
@@ -248,12 +270,8 @@ int shellLatCmd(int argc, char *argv[])
 	htLatencySnapshot_t snap;
 	htLatencyGetSnapshot(&snap);
 
-	const uint32_t crit_avg =
-			(snap.ulCriticalCount > 0U)
-					? htLatencyCyclesToUs((uint32_t)(snap.ullCriticalTotalCycles / snap.ulCriticalCount))
-					: 0U;
-	const uint32_t tick_avg =
-			(snap.ulTickCount > 0U) ? htLatencyCyclesToUs((uint32_t)(snap.ullTickTotalCycles / snap.ulTickCount)) : 0U;
+	const uint32_t crit_avg = htLatencyAverageUs(snap.ullCriticalTotalCycles, snap.ulCriticalCount);
+	const uint32_t tick_avg = htLatencyAverageUs(snap.ullTickTotalCycles, snap.ulTickCount);
 
 	prv_out_str("[lat] crit_max=");
 	prv_out_u32(htLatencyCyclesToUs(snap.ulCriticalMaxCycles));

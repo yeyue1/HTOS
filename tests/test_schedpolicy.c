@@ -531,6 +531,93 @@ static void test_fair_priority_isolation_and_vruntime_wraparound(void)
 	TEST_ASSERT_EQUAL(0, (int)uxCriticalNesting);
 }
 
+/**
+ * @brief P1.4：EDF 最早死期缓存与动态重设/唤醒失效保护。
+ */
+static void test_edf_cached_deadline_invalidation_and_unblock_miss(void)
+{
+	const htSchedPolicy_t *pxPolicy = &htSchedPolicyEdf;
+
+	setup();
+	prvAddReady(&xTasks[0]);
+	prvAddReady(&xTasks[1]);
+	prvAddReady(&xTasks[2]);
+	xTasks[1].uxTaskState = HT_TASK_BLOCKED;
+	htListRemove(&(xTasks[1].xStateListItem));
+
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetPolicy(pxPolicy));
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetDeadline(&xTasks[0], 30U));
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetDeadline(&xTasks[1], 12U));
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetDeadline(&xTasks[2], 50U));
+	pxCurrentTCB = &xTasks[0];
+
+	/* 运行至 tick 10：task0/task2 均未到期，缓存应命中且无漏期。 */
+	for (TickType_t t = 1U; t <= 10U; t++) {
+		xTickCount = t;
+		pxPolicy->vTick(pxCurrentTCB);
+	}
+	TEST_ASSERT_EQUAL(0U, htSchedEdfGetDeadlineMisses());
+
+	/* 在 tick 10 唤醒处于阻塞态且死期为 12 的 task1，并重新压低 task2 的死期至 11。 */
+	xTasks[1].uxTaskState = HT_TASK_READY;
+	htListInsertEnd(&(pxReadyTasksLists[TEST_PRIO_LOW]), &(xTasks[1].xStateListItem));
+	htSchedNotifyTaskEnqueued(&xTasks[1]);
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetDeadline(&xTasks[2], 11U));
+
+	/* tick 11 未漏期；tick 12 时 task2(11) 首次漏期；tick 13 时 task1(12) 首次漏期。 */
+	xTickCount = 11U;
+	pxPolicy->vTick(pxCurrentTCB);
+	TEST_ASSERT_EQUAL(0U, htSchedEdfGetDeadlineMisses());
+
+	xTickCount = 12U;
+	pxPolicy->vTick(pxCurrentTCB);
+	TEST_ASSERT_EQUAL(1U, htSchedEdfGetDeadlineMisses());
+	TEST_ASSERT_EQUAL(1U, xTasks[2].ucDeadlineMissed);
+
+	xTickCount = 13U;
+	pxPolicy->vTick(pxCurrentTCB);
+	TEST_ASSERT_EQUAL(2U, htSchedEdfGetDeadlineMisses());
+	TEST_ASSERT_EQUAL(1U, xTasks[1].ucDeadlineMissed);
+
+	/* 持续运行至 tick 31：task0(30) 漏期。 */
+	for (TickType_t t = 14U; t <= 31U; t++) {
+		xTickCount = t;
+		pxPolicy->vTick(pxCurrentTCB);
+	}
+	TEST_ASSERT_EQUAL(3U, htSchedEdfGetDeadlineMisses());
+	TEST_ASSERT_EQUAL(1U, xTasks[0].ucDeadlineMissed);
+	TEST_ASSERT_EQUAL(0, (int)uxCriticalNesting);
+}
+
+/**
+ * @brief P1.4：Fair-Share 单遍选优在多任务不同虚拟时间及单调下界保持场景下行为一致。
+ */
+static void test_fair_single_pass_selects_min_and_preserves_floor(void)
+{
+	const htSchedPolicy_t *pxPolicy = &htSchedPolicyFairShare;
+
+	setup();
+	prvAddReady(&xTasks[0]);
+	prvAddReady(&xTasks[1]);
+	prvAddReady(&xTasks[2]);
+	TEST_ASSERT_EQUAL(htPASS, htSchedSetPolicy(pxPolicy));
+
+	xTasks[0].ulVruntime = 15000U;
+	xTasks[1].ulVruntime = 12000U;
+	xTasks[2].ulVruntime = 18000U;
+	TEST_ASSERT(pxPolicy->pxSelectNext() == &xTasks[1]);
+
+	/* task1 推进到超过 15000 后，单遍选优改选 task0，且下界随之单调抬升到 15000。 */
+	xTasks[1].ulVruntime = 16000U;
+	TEST_ASSERT(pxPolicy->pxSelectNext() == &xTasks[0]);
+
+	/* 再加入远低于下界 15000 的任务值，必须被唤醒窗口抬升至 15000 - 4096。 */
+	xTasks[2].ulVruntime = 100U;
+	TEST_ASSERT(pxPolicy->pxSelectNext() == &xTasks[2]);
+	TEST_ASSERT_EQUAL((int)(15000U - 4096U), (int)xTasks[2].ulVruntime);
+	TEST_ASSERT_EQUAL(0, (int)uxCriticalNesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_schedpolicy.c");
@@ -552,6 +639,8 @@ int main(void)
 	RUN_TEST(test_edf_no_deadline_two_tasks_rotate_without_starvation);
 	RUN_TEST(test_edf_absolute_zero_deadline_and_preempted_miss);
 	RUN_TEST(test_fair_priority_isolation_and_vruntime_wraparound);
+	RUN_TEST(test_edf_cached_deadline_invalidation_and_unblock_miss);
+	RUN_TEST(test_fair_single_pass_selects_min_and_preserves_floor);
 
 	return UnityEnd();
 }

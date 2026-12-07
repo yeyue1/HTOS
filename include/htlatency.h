@@ -86,6 +86,14 @@ void htLatencyReset(void);
  */
 uint32_t htLatencyCyclesToUs(uint32_t ulCycles);
 
+/**
+ * @brief 把"总周期数 / 样本数"换算成平均微秒（避免 64 位软除法 __udivmoddi4）。
+ * @param[in] ullTotalCycles 累计周期数（64 位）。
+ * @param[in] ulCount        样本个数，为 0 时返回 0。
+ * @return 平均耗时，四舍五入到微秒。
+ */
+uint32_t htLatencyAverageUs(uint64_t ullTotalCycles, uint32_t ulCount);
+
 #if (configUSE_LATENCY_STATS == 1)
 
 /**

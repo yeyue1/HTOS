@@ -21,15 +21,15 @@ HTOS 是一个面向 ARM Cortex-M3 的轻量级学习型 RTOS 内核。它提供
 
 ### 队列与同步
 
-- FIFO 队列：发送、接收、查看、重置和删除。
+- FIFO / 优先插队队列：发送、`htQueueSendToFront()`、`htQueueReceive()`、查看（含 `htQueuePeekFromISR()`）、重置和删除。
 - 任务上下文支持 0 tick、有限超时和永久等待；有限等待接入调度器延时链表。
-- ISR 发送/接收接口可返回是否唤醒更高优先级任务。
+- ISR 发送/接收/插队/覆盖写接口可返回是否唤醒更高优先级任务（`htQueueSendFromISR()`、`htQueueSendToFrontFromISR()`、`htQueueOverwriteFromISR()`、`htQueueReceiveFromISR()`）。
 - `htQueueSpacesAvailable()` 查询剩余容量。
-- `htQueueOverwrite()` 用于长度为 1 的数据队列，保留最新值，适合传感器快照和状态发布。
-- `htQueueCreateStatic()` 支持调用方提供队列控制块与数据区；二值/计数信号量和普通互斥令牌也可静态创建。
-- 队列集（`configUSE_QUEUE_SETS`）：把多个队列/信号量聚成一个集合，一次等待其中任意一个有数据，见下文“队列集”一节。
-- 二值信号量、计数信号量和有上限的二值互斥令牌。
-- 递归互斥量跟踪持有者和递归深度，并对发生阻塞的高优先级任务执行优先级继承。
+- `htQueueOverwrite()` 与 `htQueueOverwriteFromISR()` 用于长度为 1 的数据队列，保留最新值，适合传感器快照和状态发布。
+- `htQueueCreateStatic()` 支持调用方提供队列控制块与数据区；二值/计数信号量和普通/递归互斥量也可静态创建。
+- 队列集（`configUSE_QUEUE_SETS`）：把多个队列/信号量聚成一个集合，一次等待其中任意一个有数据，见下文“队列集”一节（互斥量禁止加入队列集，避免破坏优先级继承链）。
+- 二值信号量、计数信号量；普通互斥量与递归互斥量均跟踪持有者、拒绝非持有者释放，并支持**多把互斥量嵌套持有与乱序释放时的完整优先级继承/回退链**（以及继承期降基优先级保护）。
+- 单生产者-单消费者（SPSC）流缓冲区与变长消息缓冲区（`configUSE_STREAM_BUFFERS` / `include/htstreambuf.h`）：支持触发水位批量唤醒、`size_t` 帧头边界保护、静态分配与 `FromISR` 接口。
 
 ### 内存与诊断
 
@@ -112,7 +112,7 @@ uint32_t ulTickUs = htLatencyCyclesToUs(snapshot.ulTickMaxCycles);
 `configMAX_PRIORITIES`、`configTOTAL_HEAP_SIZE`、`configMINIMAL_STACK_SIZE`、
 `configUSE_MUTEXES`、`configUSE_RECURSIVE_MUTEXES`、`configUSE_COUNTING_SEMAPHORES`、
 `configUSE_TASK_NOTIFICATIONS`、`configUSE_QUEUE_SETS`、`configUSE_TIMERS`、
-`configUSE_EVENT_GROUPS`、`configUSE_BLOCK_POOL`、`configSUPPORT_STATIC_ALLOCATION`、
+`configUSE_EVENT_GROUPS`、`configUSE_BLOCK_POOL`、`configUSE_STREAM_BUFFERS`、`configSUPPORT_STATIC_ALLOCATION`、
 `configUSE_TRACE_FACILITY`、`configUSE_IDLE_HOOK`、`configCHECK_FOR_STACK_OVERFLOW`、
 `configUSE_TICK_HOOK`、`configUSE_MALLOC_FAILED_HOOK`、`configGENERATE_RUN_TIME_STATS`、
 `configUSE_STATS_FORMATTING_FUNCTIONS`、`configUSE_SCHED_POLICY_FAIR_SHARE`、
@@ -426,7 +426,7 @@ python tests/run_tests.py --build --cc clang
 python tests/run_tests.py --clean
 ```
 
-也可在 `tests/` 目录使用 `make test`。主机回归包含 16 个测试套件，覆盖链表、TLSF 堆、定长块池、队列/信号量/队列集、软件定时器、事件标志组、任务通知、静态对象、递归互斥量、有限超时、tick 回绕、任务状态转换、可插拔调度策略（固定优先级/公平分享/EDF）、实时性延迟统计、MCoreDump ELF 生成、LetterShell CLI 以及 Tickless Idle。
+也可在 `tests/` 目录使用 `make test`。主机回归包含 17 个测试套件，覆盖链表、TLSF 堆、定长块池、队列/信号量/队列集、流/消息缓冲区、软件定时器、事件标志组、任务通知、静态对象、嵌套多互斥量优先级继承、有限超时、tick 回绕、任务状态转换、可插拔调度策略（固定优先级/公平分享/EDF）、实时性延迟统计、MCoreDump ELF 生成、LetterShell CLI 以及 Tickless Idle。
 
 统一构建入口在 `codex_build.toml`：
 
@@ -485,9 +485,9 @@ HTOS/
 
 - `main` 分支保留纯净 HAL-free 内核与主机测试，`feat/f103-onboard-bringup` 分支包含完整 STM32F103C8T6 CMake/Ninja 工程、板级驱动与串口集成。
 - `portable/Cortex-M/htPortContext.c` 已改为 GCC/Thumb 内联汇编，可直接由 `arm-none-eabi-gcc` 构建；CMSIS 核心头文件通过 `HT_PORT_CORE_HEADER` 覆盖，SRAM 栈地址检查默认关闭，启用时用 `HT_PORT_VALIDATE_STACK`、`HT_PORT_SRAM_START` 和 `HT_PORT_SRAM_END` 按链接脚本配置。
-- 普通互斥量仍是有上限的二值令牌，不跟踪持有者；递归互斥量已覆盖单锁的持有者、递归深度、超时与优先级继承，但多把互斥量嵌套持有时的优先级回退尚未建模。
-- 静态分配已覆盖任务、通用队列、二值/计数信号量、普通/递归互斥量、软件定时器、事件标志组与固定块池。
-- 软件定时器（`include/httimer.h`）与 24 位事件标志组（`include/hteventgroup.h`）已实现并用 `configUSE_TIMERS` / `configUSE_EVENT_GROUPS` 门控。
+- 普通互斥量与递归互斥量均已实现完整持有者校验、跨锁嵌套持有及乱序释放时的优先级继承/回退链（`htTCB_t.pxHeldMutexList`）；当需要把“释放权交给另一任务”时，仍请使用二值信号量。
+- 静态分配已覆盖任务、通用队列、二值/计数信号量、普通/递归互斥量、流/消息缓冲区、软件定时器、事件标志组与固定块池。
+- 软件定时器（`include/httimer.h`）、24 位事件标志组（`include/hteventgroup.h`）与 SPSC 流/消息缓冲区（`include/htstreambuf.h`）均通过对应开关门控，关闭时零开销。
 - `configGENERATE_RUN_TIME_STATS` 为 1 时，`htGetCPUUsage()`、`htGetIdleRunTimePercent()` 和
   `htGetRunTimeCounter()` 返回基于 `DWT->CYCCNT` 的实测值（百分比为自启动以来平均值，Tickless 休眠期间由 `htTaskStepTick()` 按等效周期补偿）。
 - 栈高水位是涂色扫描的历史估计；`configCHECK_FOR_STACK_OVERFLOW` 检查栈底 4 个字；STM32F103 无 MPU/PSPLIM，硬件级隔离需在具备 MPU 的 Cortex-M3/M4/M33 目标上扩展。

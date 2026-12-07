@@ -111,32 +111,11 @@ static htTCB_t *prvFairSelectNext(void)
 {
 	const UBaseType_t uxTopPriority = htSchedGetTopReadyPriority();
 	htList_t *pxList = &(pxReadyTasksLists[uxTopPriority]);
-	UBaseType_t uxCount = htListGetCurrentNumberOfItems(pxList);
+	const UBaseType_t uxCount = htListGetCurrentNumberOfItems(pxList);
 	htListItem_t *pxItem = htListGetHead(pxList);
-	uint32_t ulMinVruntime = 0U;
-	BaseType_t xFoundAny = htFALSE;
-
-	/* 第一遍：用有符号差值求当前最小虚拟时间，跨越 32 位回绕点依然正确。 */
-	for (UBaseType_t uxIndex = 0U; (uxIndex < uxCount) && (pxItem != NULL); uxIndex++) {
-		htTCB_t *pxTask = (htTCB_t *)htListGetItemOwner(pxItem);
-		if (pxTask != NULL) {
-			if (xFoundAny == htFALSE || (int32_t)(pxTask->ulVruntime - ulMinVruntime) < 0) {
-				ulMinVruntime = pxTask->ulVruntime;
-				xFoundAny = htTRUE;
-			}
-		}
-		pxItem = htListGetNext(pxItem);
-	}
-	if (xFoundAny == htFALSE) {
-		return NULL;
-	}
-
-	/* 本优先级下界单调不减。 */
-	prvFairAdvanceFloor(uxTopPriority, ulMinVruntime);
-
-	/* 第二遍：唤醒保护 + 选最小。 */
 	htTCB_t *pxBest = NULL;
-	pxItem = htListGetHead(pxList);
+
+	/* 单遍扫描：同时执行唤醒保护并选出虚拟时间最小的任务，随后单调抬升本优先级下界。 */
 	for (UBaseType_t uxIndex = 0U; (uxIndex < uxCount) && (pxItem != NULL); uxIndex++) {
 		htTCB_t *pxTask = (htTCB_t *)htListGetItemOwner(pxItem);
 		if (pxTask != NULL) {
@@ -146,6 +125,10 @@ static htTCB_t *prvFairSelectNext(void)
 			}
 		}
 		pxItem = htListGetNext(pxItem);
+	}
+
+	if (pxBest != NULL) {
+		prvFairAdvanceFloor(uxTopPriority, pxBest->ulVruntime);
 	}
 
 	return pxBest;

@@ -72,7 +72,7 @@ UBaseType_t htListRemove(htListItem_t *pxItemToRemove);
  * @param[in] pvOwner 所有者指针，内核里通常传任务的 TCB。
  * @note 内核靠该字段从链表项反查 TCB，因此插入前必须设置。
  */
-void htListSetItemOwner(htListItem_t *pxListItem, void *pvOwner);
+void htListSetItemOwner(htListItem_t *pxItem, void *pvOwner);
 
 /**
  * @brief 设置链表项的排序值。
@@ -81,7 +81,7 @@ void htListSetItemOwner(htListItem_t *pxListItem, void *pvOwner);
  * @param[in] xValue 排序值；用于就绪表时是"优先级取反"，用于延时表时是唤醒 tick。
  * @note 修改已挂入链表的项的值不会重新排序，需先摘除再插入。
  */
-void htListSetItemValue(htListItem_t *pxListItem, TickType_t xValue);
+void htListSetItemValue(htListItem_t *pxItem, TickType_t xValue);
 
 /**
  * @brief 读取链表项的排序值。
@@ -89,7 +89,7 @@ void htListSetItemValue(htListItem_t *pxListItem, TickType_t xValue);
  * @param[in] pxListItem 目标链表项。
  * @return 该链表项的 xItemValue。
  */
-TickType_t htListGetItemValue(htListItem_t *pxListItem);
+TickType_t htListGetItemValue(htListItem_t *pxItem);
 
 /**
  * @brief 读取链表项的所有者。
@@ -97,7 +97,7 @@ TickType_t htListGetItemValue(htListItem_t *pxListItem);
  * @param[in] pxListItem 目标链表项。
  * @return 所有者指针；未设置时为 NULL。
  */
-void *htListGetItemOwner(htListItem_t *pxListItem);
+void *htListGetItemOwner(htListItem_t *pxItem);
 
 /* ------------------------------------------------------------------ */
 /* 3. 容器相关操作                                                     */

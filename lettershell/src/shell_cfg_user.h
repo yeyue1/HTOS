@@ -33,6 +33,8 @@
 #define SHELL_MALLOC(size) 0
 #define SHELL_FREE(obj) 0
 
+#define SHELL_USING_LOCK 1
+
 #define SHELL_GET_TICK() ((int)xTickCount)
 
 #define SHELL_DEFAULT_USER "root"

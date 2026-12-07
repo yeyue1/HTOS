@@ -52,14 +52,14 @@ SemaphoreHandle_t htSemaphoreCreateCountingStatic(
 		UBaseType_t uxMaxCount, UBaseType_t uxInitialCount, htQUEUE_t *pxQueueBuffer);
 
 /**
- * @brief 动态创建普通互斥量，初始为可用状态。
+ * @brief 动态创建互斥量，初始为可用状态。
  *
  * @return 互斥量句柄，内存不足返回 NULL。
- * @note 普通互斥量是上限为 1 的二值令牌，不支持递归获取、也不做优先级继承。
+ * @note 支持所有权校验、优先级继承及多把互斥量嵌套持有时的逐级回退，但不允许同一任务递归重入。
  */
 SemaphoreHandle_t htSemaphoreCreateMutex(void);
 /**
- * @brief 用调用方提供的控制块静态创建普通互斥量。
+ * @brief 用调用方提供的控制块静态创建互斥量。
  *
  * @param[in] pxQueueBuffer 调用方提供的队列控制块。
  * @return 互斥量句柄，参数非法返回 NULL。
@@ -83,9 +83,9 @@ SemaphoreHandle_t htSemaphoreCreateRecursiveMutex(void);
 SemaphoreHandle_t htSemaphoreCreateRecursiveMutexStatic(htQUEUE_t *pxQueueBuffer);
 
 /**
- * @brief 查询递归互斥量当前持有者任务句柄。
+ * @brief 查询互斥量（普通或递归）当前持有者任务句柄。
  *
- * @param[in] xMutex 递归互斥量句柄。
+ * @param[in] xMutex 互斥量句柄。
  * @return 当前持有者任务句柄；未持有或参数非法返回 NULL。
  */
 TaskHandle_t htSemaphoreGetMutexHolder(SemaphoreHandle_t xMutex);
@@ -116,12 +116,11 @@ BaseType_t htSemaphoreTake(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait
 BaseType_t htSemaphoreTakeFromISR(SemaphoreHandle_t xSemaphore, BaseType_t *pxHigherPriorityTaskWoken);
 
 /**
- * @brief 获取普通互斥量。
+ * @brief 获取互斥量（带所有权与优先级继承，不可重入）。
  *
  * @param[in] xSemaphore 互斥量句柄。
  * @param[in] xTicksToWait 最长阻塞 tick 数。
  * @return htPASS(0) 表示成功，htFAIL(-1) 表示超时或参数非法。
- * @note 普通互斥量使用有上限的二值令牌，不提供递归计数。
  */
 BaseType_t htSemaphoreTakeMutex(SemaphoreHandle_t xSemaphore, TickType_t xTicksToWait);
 

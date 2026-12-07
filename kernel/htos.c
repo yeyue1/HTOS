@@ -26,9 +26,6 @@
 /** 构建号，预留给后续版本标识使用，当前不参与任何逻辑判断。 */
 #define HT_OS_VERSION_BUILD 0
 
-/* 系统滴答计数器：由 httask.c 定义，这里只做外部声明，避免重复定义。 */
-extern TickType_t xTickCount;
-
 /** 内核是否已完成初始化：0 表示未初始化，非 0 表示已完成。 */
 int gOSInitialized = 0;
 /** 调度器是否已启动：0 表示未运行，非 0 表示已进入多任务状态。 */
@@ -204,7 +201,7 @@ int htOSTaskDelete(TaskHandle_t task)
 		return -1; /* 参数错误：句柄为空。 */
 	}
 
-	htTaskDelete((TaskHandle_t)task);
+	htTaskDelete(task);
 	return 0; /* 内核删除接口无返回值，按成功处理。 */
 }
 
