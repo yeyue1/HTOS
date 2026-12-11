@@ -16,45 +16,43 @@
 #include "htschedpolicy.h"
 #include "httask.h"
 #include "htkernel_internal.h"
+#include "htmutex_internal.h"
 
 #if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 
-/** @brief 传递式优先级继承与回退链路的最大追踪跳数，保证临界区 O(1) 有界时间并免疫环路。 */
-#define HT_MUTEX_MAX_INHERIT_DEPTH 16U
+#if (configUSE_MUTEX_DEADLOCK_DETECT == 1)
+#if (configUSE_DEADLOCK_HOOK == 1)
+__attribute__((weak)) void htDeadlockHook(TaskHandle_t xTask, SemaphoreHandle_t xMutex)
+{
+	(void)xTask;
+	(void)xMutex;
+}
+#endif
 
 /**
- * @brief 把任务的优先级改成指定值，并同步修好它在就绪链表和事件链表中的位置。
+ * @brief 在线等待图成环检测：判断 pxWaiter 阻塞等待 pxHolderTask 持有的互斥量是否会闭合成环（须在临界区内调用）。
  */
-static void prvMoveReadyTaskToPriority(htTCB_t *pxTask, UBaseType_t uxPriority)
+static BaseType_t prvWouldCauseMutexDeadlock(const htTCB_t *pxWaiter, const htTCB_t *pxHolderTask)
 {
-	if (pxTask == NULL || uxPriority >= configMAX_PRIORITIES) {
-		return;
+	const htTCB_t *pxCur = pxHolderTask;
+
+	for (UBaseType_t uxDepth = 0U; uxDepth < HT_MUTEX_MAX_INHERIT_DEPTH && pxCur != NULL; uxDepth++) {
+		if (pxCur == pxWaiter) {
+			return htTRUE;
+		}
+		const htQUEUE_t *pxNextMutex = pxCur->pxWaitingMutex;
+		if (pxNextMutex == NULL) {
+			return htFALSE;
+		}
+		const htTCB_t *pxNextOwner = pxNextMutex->u.xMutex.xTaskHandle;
+		if (pxNextOwner == NULL || pxNextOwner == pxCur || pxNextOwner == pxHolderTask) {
+			break;
+		}
+		pxCur = pxNextOwner;
 	}
-	const UBaseType_t uxOldPriority = pxTask->uxPriority;
-	htList_t *pxEventList = pxTask->xEventListItem.pxContainer;
-	const BaseType_t xTaskIsReady =
-			pxTask->uxTaskState == HT_TASK_READY || pxTask->uxTaskState == HT_TASK_RUNNING ? htTRUE : htFALSE;
-	if (xTaskIsReady == htTRUE) {
-		htListRemove(&(pxTask->xStateListItem));
-		htSchedClearReadyPriorityIfEmpty(uxOldPriority);
-	}
-	if (pxEventList != NULL) {
-		htListRemove(&(pxTask->xEventListItem));
-	}
-	pxTask->uxPriority = (uint8_t)uxPriority;
-#if (configUSE_TRACE_FACILITY == 1)
-	htListSetItemValue(&(pxTask->xAllListItem), configMAX_PRIORITIES - uxPriority);
-#endif
-	htListSetItemValue(&(pxTask->xEventListItem), configMAX_PRIORITIES - uxPriority);
-	if (xTaskIsReady == htTRUE) {
-		htListSetItemValue(&(pxTask->xStateListItem), configMAX_PRIORITIES - uxPriority);
-		htListInsertEnd(&(pxReadyTasksLists[uxPriority]), &(pxTask->xStateListItem));
-		htSchedRecordReadyPriority(uxPriority);
-	}
-	if (pxEventList != NULL) {
-		htListInsert(pxEventList, &(pxTask->xEventListItem));
-	}
+	return htFALSE;
 }
+#endif /* configUSE_MUTEX_DEADLOCK_DETECT == 1 */
 
 /**
  * @brief 将新取得的互斥量挂入持有者的 pxHeldMutexList（须在临界区内调用）。
@@ -88,48 +86,6 @@ static void prvRemoveHeldMutex(htTCB_t *pxOwner, htQUEUE_t *pxMutex)
 }
 
 /**
- * @brief 按持有者基础优先级与全部剩余持锁的最高等待者重算并回退优先级，并沿等待链传递（须在临界区内调用）。
- */
-static void prvRecalculateMutexOwnerPriority(htTCB_t *pxOwner)
-{
-	htTCB_t *pxStart = pxOwner;
-	htTCB_t *pxCur = pxOwner;
-
-	for (UBaseType_t uxDepth = 0U; uxDepth < HT_MUTEX_MAX_INHERIT_DEPTH && pxCur != NULL; uxDepth++) {
-		UBaseType_t uxTargetPriority = (UBaseType_t)pxCur->uxBasePriority;
-		if (uxTargetPriority >= configMAX_PRIORITIES) {
-			uxTargetPriority = configMAX_PRIORITIES - 1U;
-		}
-
-		for (htQUEUE_t *pxMutex = pxCur->pxHeldMutexList; pxMutex != NULL;
-				pxMutex = pxMutex->u.xMutex.pxNextHeldMutex) {
-			htListItem_t *pxHead = htListGetHead(&(pxMutex->xTasksWaitingToReceive));
-			if (pxHead != NULL) {
-				const htTCB_t *pxTopWaiter = (const htTCB_t *)htListGetItemOwner(pxHead);
-				if (pxTopWaiter != NULL && pxTopWaiter->uxPriority > uxTargetPriority) {
-					uxTargetPriority = pxTopWaiter->uxPriority;
-				}
-			}
-		}
-
-		if (pxCur->uxPriority == uxTargetPriority) {
-			break;
-		}
-		prvMoveReadyTaskToPriority(pxCur, uxTargetPriority);
-
-		htQUEUE_t *pxNextMutex = pxCur->pxWaitingMutex;
-		if (pxNextMutex == NULL) {
-			break;
-		}
-		htTCB_t *pxNextOwner = pxNextMutex->u.xMutex.xTaskHandle;
-		if (pxNextOwner == NULL || pxNextOwner == pxCur || pxNextOwner == pxStart) {
-			break;
-		}
-		pxCur = pxNextOwner;
-	}
-}
-
-/**
  * @brief 按传递式优先级继承规则沿等待链提升互斥量持有者优先级（须在临界区内调用）。
  */
 static void prvInheritMutexOwnerPriority(htTCB_t *pxOwner, UBaseType_t uxWaiterPriority)
@@ -144,7 +100,7 @@ static void prvInheritMutexOwnerPriority(htTCB_t *pxOwner, UBaseType_t uxWaiterP
 		if (uxWaiterPriority <= pxCur->uxPriority) {
 			break;
 		}
-		prvMoveReadyTaskToPriority(pxCur, uxWaiterPriority);
+		htTaskMoveToPriorityLocked(pxCur, uxWaiterPriority);
 
 		htQUEUE_t *pxNextMutex = pxCur->pxWaitingMutex;
 		if (pxNextMutex == NULL) {
@@ -372,13 +328,13 @@ TaskHandle_t htSemaphoreGetMutexHolder(SemaphoreHandle_t xMutex)
 }
 
 /**
- * @brief 删除信号量/互斥量，释放其占用的内存。
+ * @brief 删除信号量/互斥量，安全唤醒残余等待者并释放其占用的内存。
  *
  * @param[in] xSemaphore 要删除的句柄，可为 NULL（此时直接返回）。
  * @note 静态创建的信号量不会释放内存，只会把控制块里的长度、项大小和计数清零。
- * @warning 删除时若还有任务阻塞在该信号量上，这些任务不会被唤醒，行为未定义；
- *          请先确认没有等待者再删除。
- * @warning 删除后原句柄立即失效，其他任务再使用会访问已释放内存。
+ * @note 若删除时仍有任务阻塞在该信号量/互斥量上，所有等待者会被立即唤醒并返回 htFAIL；
+ *       若互斥量当前正被某任务持有，也会同步从持有者持锁链摘除并重算优先级。
+ * @warning 删除后原句柄立即失效，其他任务再使用属未定义行为。
  */
 void htSemaphoreDelete(SemaphoreHandle_t xSemaphore)
 {
@@ -465,8 +421,17 @@ BaseType_t htSemaphoreGive(SemaphoreHandle_t xSemaphore)
  */
 BaseType_t htSemaphoreTakeFromISR(SemaphoreHandle_t xSemaphore, BaseType_t *pxHigherPriorityTaskWoken)
 {
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
 	BaseType_t xReturn;
 	uint8_t ucBuffer[4];
+
+	if (pxQueue != NULL &&
+			(pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX || pxQueue->ucQueueType == htQUEUE_TYPE_RECURSIVE_MUTEX)) {
+		if (pxHigherPriorityTaskWoken != NULL) {
+			*pxHigherPriorityTaskWoken = htFALSE;
+		}
+		return htFAIL;
+	}
 
 	xReturn = htQueueReceiveFromISR(xSemaphore, ucBuffer, pxHigherPriorityTaskWoken);
 	return xReturn;
@@ -477,18 +442,28 @@ BaseType_t htSemaphoreTakeFromISR(SemaphoreHandle_t xSemaphore, BaseType_t *pxHi
  *
  * @param[in] xSemaphore 信号量句柄。
  * @param[out] pxHigherPriorityTaskWoken 回填“是否有更高优先级任务被唤醒”，可为 NULL。
- * @return htPASS 释放成功；htFAIL 参数非法或计数已满。
+ * @return htPASS 释放成功；htFAIL 参数非法、传入互斥量句柄或计数已满。
  *
  * 若本次入队唤醒了等待接收的任务且其优先级高于当前任务，则把
  * *pxHigherPriorityTaskWoken 置为 htTRUE，供 ISR 退出时触发任务切换。
  *
  * @note 常见的“中断置位、任务清零”二值信号量用法就是本函数 + 任务里的 take。
- * @warning 不要在 ISR 里对递归互斥量调用本函数。
+ * @warning 互斥量（含普通与递归）具有任务所有权与优先级继承语义，禁止在 ISR 中调用，
+ *          本函数会在入口直接拦截并返回 htFAIL。
  */
 BaseType_t htSemaphoreGiveFromISR(SemaphoreHandle_t xSemaphore, BaseType_t *pxHigherPriorityTaskWoken)
 {
+	htQUEUE_t *pxQueue = (htQUEUE_t *)xSemaphore;
 	BaseType_t xReturn;
 	uint8_t ucDummy = 0U;
+
+	if (pxQueue != NULL &&
+			(pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX || pxQueue->ucQueueType == htQUEUE_TYPE_RECURSIVE_MUTEX)) {
+		if (pxHigherPriorityTaskWoken != NULL) {
+			*pxHigherPriorityTaskWoken = htFALSE;
+		}
+		return htFAIL;
+	}
 
 	xReturn = htQueueSendFromISR(xSemaphore, &ucDummy, pxHigherPriorityTaskWoken);
 	return xReturn;
@@ -564,6 +539,17 @@ static BaseType_t prvMutexTakeCommon(SemaphoreHandle_t xSemaphore, TickType_t xT
 			return htFAIL;
 		}
 
+#if (configUSE_MUTEX_DEADLOCK_DETECT == 1)
+		/* 在修改任何链表与提升优先级前执行在线等待图成环检测，拦截 1 跳自锁与 AB-BA/多跳死锁。 */
+		if (prvWouldCauseMutexDeadlock(pxCurrentTCB, pxHolder->xTaskHandle) == htTRUE) {
+			htExitCritical();
+#if (configUSE_DEADLOCK_HOOK == 1)
+			htDeadlockHook((TaskHandle_t)pxCurrentTCB, xSemaphore);
+#endif
+			return htERR_DEADLOCK;
+		}
+#endif
+
 		/* 锁被其他任务持有：沿等待链传递提升持有者优先级，并将当前任务挂入等待链表阻塞。 */
 		if (pxHolder->xTaskHandle != pxCurrentTCB) {
 			prvInheritMutexOwnerPriority(pxHolder->xTaskHandle, (UBaseType_t)pxCurrentTCB->uxPriority);
@@ -575,6 +561,7 @@ static BaseType_t prvMutexTakeCommon(SemaphoreHandle_t xSemaphore, TickType_t xT
 		htListSetItemValue(&(pxCurrentTCB->xEventListItem), configMAX_PRIORITIES - pxCurrentTCB->uxPriority);
 		htListInsert(&(pxQueue->xTasksWaitingToReceive), &(pxCurrentTCB->xEventListItem));
 		pxCurrentTCB->pxWaitingMutex = pxQueue;
+		pxCurrentTCB->ucWaitAborted = 0U;
 
 		if (xRemainingTicks != htBLOCKED_INDEFINITELY) {
 			const TickType_t xTimeToWake = xTickCount + xRemainingTicks;
@@ -593,6 +580,11 @@ static BaseType_t prvMutexTakeCommon(SemaphoreHandle_t xSemaphore, TickType_t xT
 		htExitCritical();
 		htTaskYield();
 
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return htFAIL;
+		}
+
 		if (xTicksToWait != htBLOCKED_INDEFINITELY) {
 			const TickType_t xElapsed = xTickCount - xStartTime;
 			if (xElapsed >= xTicksToWait) {
@@ -600,7 +592,7 @@ static BaseType_t prvMutexTakeCommon(SemaphoreHandle_t xSemaphore, TickType_t xT
 				htListRemove(&(pxCurrentTCB->xEventListItem));
 				pxCurrentTCB->pxWaitingMutex = NULL;
 				if (pxQueue->u.xMutex.xTaskHandle != NULL) {
-					prvRecalculateMutexOwnerPriority(pxQueue->u.xMutex.xTaskHandle);
+					htMutexRecalculateChainLocked(pxQueue->u.xMutex.xTaskHandle);
 				}
 				htExitCritical();
 				return htFAIL;
@@ -642,7 +634,7 @@ static BaseType_t prvMutexGiveCommon(SemaphoreHandle_t xSemaphore, BaseType_t xI
 			prvRemoveHeldMutex(pxCurrentTCB, pxQueue);
 			pxHolder->xTaskHandle = NULL;
 			pxQueue->uxMessagesWaiting = 1U;
-			prvRecalculateMutexOwnerPriority(pxCurrentTCB);
+			htMutexRecalculateChainLocked(pxCurrentTCB);
 
 			htTCB_t *pxUnblocked = prvUnblockMutexWaiter(&(pxQueue->xTasksWaitingToReceive));
 #if (configUSE_PREEMPTION == 1)

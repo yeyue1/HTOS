@@ -261,6 +261,23 @@ void PendSV_Handler(void);
 void SVC_Handler(void);
 
 /**
+ * @brief 涂色初始化 Cortex-M3 主栈（MSP / 中断栈）空闲下半段并登记栈底边界。
+ *
+ * @note 由 htStartScheduler() 在关中断且切入首个任务前调用，保留当前活动 SP 安全裕量不覆写。
+ */
+void htPortInitISRStack(void);
+
+/**
+ * @brief 查询主栈（MSP / 中断栈）栈底连续未被触碰的高水位余量（单位 StackType_t word）。
+ */
+UBaseType_t htPortGetISRStackHighWaterMark(void);
+
+/**
+ * @brief 校验主栈（MSP / 中断栈）栈底 4 字哨兵是否完好，完好返回 htPASS，被写穿返回 htFAIL。
+ */
+BaseType_t htPortCheckISRStackSentinel(void);
+
+/**
  * @brief 硬 fault 现场快照：异常压栈的 8 个寄存器加 SCB 的故障状态寄存器。
  *
  * @note ulCore 的固定顺序是 R0、R1、R2、R3、R12、LR、PC、xPSR，与 Cortex-M

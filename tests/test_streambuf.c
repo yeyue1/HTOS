@@ -404,6 +404,95 @@ static void test_message_buffer_framing_wraparound_and_small_rx_buffer(void)
 	TEST_ASSERT_EQUAL(0U, s_isr_critical_nesting);
 }
 
+static void test_message_buffer_static_and_receive_from_isr_wakes_sender(void)
+{
+	reset_env();
+	htTCB_t curr;
+	htTCB_t sender;
+	init_task(&curr, 1U);
+	init_task(&sender, 5U);
+
+	/* 静态消息缓冲区零堆分配校验 */
+	static uint8_t mb_storage[32];
+	static htStreamBuffer_t mb_struct;
+	MessageBufferHandle_t mb = htMessageBufferCreateStatic(sizeof(mb_storage), mb_storage, &mb_struct);
+	TEST_ASSERT_NOT_NULL(mb);
+	TEST_ASSERT_EQUAL(0U, s_alloc_count);
+
+	const char msg[] = "static-msg";
+	TEST_ASSERT_EQUAL(10U, htMessageBufferSend(mb, msg, 10U, 0U));
+	char out[16] = {0};
+	TEST_ASSERT_EQUAL(10U, htMessageBufferReceive(mb, out, sizeof(out), 0U));
+	TEST_ASSERT_EQUAL(0, memcmp(out, msg, 10U));
+	htMessageBufferDelete(mb);
+	TEST_ASSERT_EQUAL(0U, s_free_count);
+
+	/* 满流缓冲区：高优先级发送者阻塞在 pxTaskWaitingToSend，由 ReceiveFromISR 腾出空间唤醒 */
+	static uint8_t sb_storage[8];
+	static htStreamBuffer_t sb_struct;
+	StreamBufferHandle_t sb = htStreamBufferCreateStatic(sizeof(sb_storage), 1U, sb_storage, &sb_struct);
+	TEST_ASSERT_NOT_NULL(sb);
+	TEST_ASSERT_EQUAL(8U, htStreamBufferSend(sb, "12345678", 8U, 0U));
+	TEST_ASSERT_EQUAL(htTRUE, htStreamBufferIsFull(sb));
+
+	htListRemove(&(sender.xStateListItem));
+	sender.uxTaskState = HT_TASK_BLOCKED;
+	sb_struct.pxTaskWaitingToSend = &sender;
+	sender.ppxStreamWaitSlot = &(sb_struct.pxTaskWaitingToSend);
+
+	pxCurrentTCB = &curr;
+	BaseType_t woken = htFALSE;
+	uint8_t rx[4] = {0};
+	TEST_ASSERT_EQUAL(4U, htStreamBufferReceiveFromISR(sb, rx, sizeof(rx), &woken));
+	TEST_ASSERT_EQUAL(0, memcmp(rx, "1234", 4U));
+	TEST_ASSERT_EQUAL(htTRUE, woken);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, sender.uxTaskState);
+	TEST_ASSERT_NULL(sb_struct.pxTaskWaitingToSend);
+	TEST_ASSERT_NULL(sender.ppxStreamWaitSlot);
+
+	htStreamBufferDelete(sb);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+	TEST_ASSERT_EQUAL(0U, s_isr_critical_nesting);
+}
+
+static void test_stream_buffer_delete_aborts_blocked_sender_and_receiver_cleanly(void)
+{
+	reset_env();
+	htTCB_t curr;
+	htTCB_t rx_waiter;
+	htTCB_t tx_waiter;
+	init_task(&curr, 1U);
+	init_task(&rx_waiter, 3U);
+	init_task(&tx_waiter, 4U);
+	pxCurrentTCB = &curr;
+
+	StreamBufferHandle_t sb = htStreamBufferCreate(16U, 4U);
+	TEST_ASSERT_NOT_NULL(sb);
+
+	htListRemove(&(rx_waiter.xStateListItem));
+	rx_waiter.uxTaskState = HT_TASK_BLOCKED;
+	sb->pxTaskWaitingToReceive = &rx_waiter;
+	rx_waiter.ppxStreamWaitSlot = &(sb->pxTaskWaitingToReceive);
+
+	htListRemove(&(tx_waiter.xStateListItem));
+	tx_waiter.uxTaskState = HT_TASK_BLOCKED;
+	sb->pxTaskWaitingToSend = &tx_waiter;
+	tx_waiter.ppxStreamWaitSlot = &(sb->pxTaskWaitingToSend);
+
+	s_yield_count = 0U;
+	htStreamBufferDelete(sb);
+
+	TEST_ASSERT_EQUAL(s_alloc_count, s_free_count);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, rx_waiter.uxTaskState);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, tx_waiter.uxTaskState);
+	TEST_ASSERT_EQUAL(1U, rx_waiter.ucWaitAborted);
+	TEST_ASSERT_EQUAL(1U, tx_waiter.ucWaitAborted);
+	TEST_ASSERT_NULL(rx_waiter.ppxStreamWaitSlot);
+	TEST_ASSERT_NULL(tx_waiter.ppxStreamWaitSlot);
+	TEST_ASSERT_EQUAL(1U, s_yield_count);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_streambuf.c");
@@ -412,5 +501,7 @@ int main(void)
 	RUN_TEST(test_stream_trigger_level_blocking_timeout_and_reset);
 	RUN_TEST(test_stream_isr_wakes_higher_priority_task);
 	RUN_TEST(test_message_buffer_framing_wraparound_and_small_rx_buffer);
+	RUN_TEST(test_message_buffer_static_and_receive_from_isr_wakes_sender);
+	RUN_TEST(test_stream_buffer_delete_aborts_blocked_sender_and_receiver_cleanly);
 	return UnityEnd();
 }

@@ -322,6 +322,47 @@ static void test_coredump_routes_output_to_injected_console(void)
 	TEST_ASSERT_NOT_NULL(strstr(ctx.buf, "\n} coredump end\n"));
 }
 
+static size_t prv_mock_mcd_write_fallback(void *pvCtx, const char *pcData, size_t uxLen)
+{
+	prv_mock_mcd_write_panic(pvCtx, pcData, uxLen);
+	return uxLen;
+}
+
+/**
+ * @brief A1：验证 writePanic == NULL 时自动回退到 write，且 mcd_htos_set_console(NULL) 后恢复弱钩子输出。
+ */
+static void test_coredump_fallback_to_write_and_restore_weak_hook(void)
+{
+	static const htConsoleOps_t ops_no_panic = {
+			.write = prv_mock_mcd_write_fallback,
+			.read = NULL,
+			.writePanic = NULL,
+			.lock = NULL,
+			.unlock = NULL,
+	};
+	static mock_mcd_console_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	const htConsoleDevice_t dev = {.pxOps = &ops_no_panic, .pvContext = &ctx};
+
+	prv_reset_env();
+	TaskHandle_t hA = htTaskCreateStatic(prv_dummy_task, "fbT", 128U, NULL, HT_NORMAL_TASK, s_stack_a, &s_tcb_a);
+	TEST_ASSERT_NOT_NULL(hA);
+	pxCurrentTCB = (htTCB_t *)hA;
+
+	/* 1. writePanic 为 NULL 时回退到常规 write */
+	mcd_htos_set_console(&dev);
+	TEST_ASSERT_EQUAL(MCD_OK, mcd_dump_serial());
+	TEST_ASSERT_EQUAL(0U, s_serial_log_len);
+	TEST_ASSERT(ctx.panic_calls > 0U);
+	TEST_ASSERT_NOT_NULL(strstr(ctx.buf, "coredump start : {\n"));
+
+	/* 2. 解除注入后自动恢复弱钩子 mcd_htos_write() */
+	mcd_htos_set_console(NULL);
+	TEST_ASSERT_EQUAL(MCD_OK, mcd_dump_serial());
+	TEST_ASSERT(s_serial_log_len > 0U);
+	TEST_ASSERT_NOT_NULL(strstr(s_serial_log, "coredump start : {\n"));
+}
+
 int main(void)
 {
 	UnityBegin(__FILE__);
@@ -329,5 +370,6 @@ int main(void)
 	RUN_TEST(test_hardfault_hook_preserves_fault_and_callee_registers);
 	RUN_TEST(test_memory_coredump_store_and_replay_to_serial);
 	RUN_TEST(test_coredump_routes_output_to_injected_console);
+	RUN_TEST(test_coredump_fallback_to_write_and_restore_weak_hook);
 	return UnityEnd();
 }

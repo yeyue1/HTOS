@@ -215,6 +215,7 @@ typedef struct htHeapStats {
  *
  * @param[out] pxStats 输出快照结构体指针，不可为 NULL。
  * @note 在内核临界区内完成物理块扫描，不产生任何堆分配。
+ * @warning 本函数在关中断临界区内线性扫描整堆物理块，耗时随块数增长，仅限调试/低频诊断调用。
  */
 void htGetHeapStats(htHeapStats_t *pxStats);
 
@@ -224,6 +225,8 @@ void htGetHeapStats(htHeapStats_t *pxStats);
  * @return 堆结构完全自洽返回 htPASS；检测到越界、前驱失配、未合并相邻空闲块、
  *         空闲量失账或位图/链表损坏时返回 htFAIL。
  * @note 有界遍历上限保护，即便块头已被踩坏成环也不会死循环。
+ * @warning 本函数全程在内核临界区内扫描物理块链与 128 条空闲链，会明显抬高临界区关中断峰值，
+ *          请仅在 Shell/自检/调试阶段按需调用，勿置于硬实时主循环。
  */
 BaseType_t htHeapCheckIntegrity(void);
 

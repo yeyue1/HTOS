@@ -17,6 +17,7 @@
 #include "htscheduler.h"
 #include "httask.h"
 #include "httimer.h"
+#include "hteventgroup.h"
 
 htTCB_t *pxCurrentTCB = NULL;
 TickType_t xTickCount = 0U;
@@ -287,11 +288,127 @@ static void test_timer_survives_32bit_tick_wraparound_and_isr_commands(void)
 	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
 }
 
+static void test_periodic_timer_remaining_across_tick_wraparound_does_not_loop(void)
+{
+	prvResetEnv(UINT32_MAX - 2U);
+	htTimer_t xShortBuf;
+	htTimer_t xLongBuf;
+	int xIdShort = 31;
+	int xIdLong = 32;
+
+	/* 两个自动重载定时器在回绕前均落入旧当前链表（到期点 UINT32_MAX - 1）：
+	   - xShort 周期 5，回绕后重排期落入新当前链表；
+	   - xLong 周期 0x70000000，回绕后重排期再次跨回绕落入新溢出链表。 */
+	TimerHandle_t xShort = htTimerCreateStatic("short", 1U, htTRUE, &xIdShort, prvPeriodicCallback, &xShortBuf);
+	TimerHandle_t xLong = htTimerCreateStatic("long", 1U, htTRUE, &xIdLong, prvPeriodicCallback, &xLongBuf);
+	TEST_ASSERT_NOT_NULL(xShort);
+	TEST_ASSERT_NOT_NULL(xLong);
+	TEST_ASSERT_EQUAL(htPASS, htTimerStart(xShort, 0U));
+	TEST_ASSERT_EQUAL(htPASS, htTimerStart(xLong, 0U));
+	TEST_ASSERT_EQUAL(1U, htTimerProcessStep(UINT32_MAX - 2U));
+
+	/* 直接把两者的周期改成跨回绕重排期值，但不提前推进到 UINT32_MAX - 1，令它们在回绕瞬间仍残留于旧当前链表。 */
+	xShortBuf.xTimerPeriodInTicks = 5U;
+	xLongBuf.xTimerPeriodInTicks = 0x70000000U;
+
+	/* 发生 32 位回绕：xNow = 3 < UINT32_MAX - 2。必须各精确触发 1 次、不死循环，并重排期至 3+5=8。 */
+	TEST_ASSERT_EQUAL(5U, htTimerProcessStep(3U));
+	TEST_ASSERT_EQUAL(2U, s_periodic_hits);
+	TEST_ASSERT_EQUAL(htTRUE, htTimerIsActive(xShort));
+	TEST_ASSERT_EQUAL(htTRUE, htTimerIsActive(xLong));
+
+	/* 下一次周期到期于 t = 8（xShort），而 xLong 位于新溢出链表尚未到期。 */
+	TEST_ASSERT_EQUAL(1U, htTimerProcessStep(7U));
+	TEST_ASSERT_EQUAL(2U, s_periodic_hits);
+	TEST_ASSERT_EQUAL(5U, htTimerProcessStep(8U));
+	TEST_ASSERT_EQUAL(3U, s_periodic_hits);
+
+	/* 栈上静态分配的活动定时器必须在函数栈帧退出前停止摘链。 */
+	TEST_ASSERT_EQUAL(htPASS, htTimerStop(xShort, 0U));
+	TEST_ASSERT_EQUAL(htPASS, htTimerStop(xLong, 0U));
+	TEST_ASSERT_EQUAL(htBLOCKED_INDEFINITELY, htTimerProcessStep(9U));
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
+static void *s_pended_arg1;
+static uint32_t s_pended_arg2;
+static uint32_t s_pended_calls;
+
+static void prvPendedCallback(void *pvParam1, uint32_t ulParam2)
+{
+	s_pended_calls++;
+	s_pended_arg1 = pvParam1;
+	s_pended_arg2 = ulParam2;
+}
+
+/**
+ * @brief K7：验证 htTimerPendFunctionCall / FromISR 下半部回调投递，以及开启定时器服务时
+ *        htEventGroupSetBitsFromISR 严格走 O(1) 守护任务延迟广播唤醒。
+ */
+static void test_timer_pend_function_call_and_deferred_isr_event_bits(void)
+{
+	prvResetEnv(10U);
+	s_pended_calls = 0U;
+	s_pended_arg1 = NULL;
+	s_pended_arg2 = 0U;
+
+	int dummy_ctx = 77;
+	BaseType_t rc = htTimerPendFunctionCall(NULL, &dummy_ctx, 1U, 0U);
+	TEST_ASSERT_EQUAL(htFAIL, rc);
+
+	rc = htTimerPendFunctionCall(prvPendedCallback, &dummy_ctx, 0x1234U, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	TEST_ASSERT_EQUAL(0U, s_pended_calls);
+
+	(void)htTimerProcessStep(10U);
+	TEST_ASSERT_EQUAL(1U, s_pended_calls);
+	TEST_ASSERT(s_pended_arg1 == &dummy_ctx);
+	TEST_ASSERT_EQUAL(0x1234U, s_pended_arg2);
+
+	BaseType_t woken = htFALSE;
+	rc = htTimerPendFunctionCallFromISR(prvPendedCallback, &dummy_ctx, 0xABCDU, &woken);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	(void)htTimerProcessStep(10U);
+	TEST_ASSERT_EQUAL(2U, s_pended_calls);
+	TEST_ASSERT_EQUAL(0xABCDU, s_pended_arg2);
+
+	/* 验证 htEventGroupSetBitsFromISR 在定时器服务就绪时走 O(1) 延迟入队：ISR 返回时尚未扫表唤醒，
+	   守护任务执行 htTimerProcessStep() 后完成广播唤醒。 */
+	htEventGroup_t eg_buf;
+	EventGroupHandle_t eg = htEventGroupCreateStatic(&eg_buf);
+	TEST_ASSERT_NOT_NULL(eg);
+
+	htTCB_t waiter;
+	memset(&waiter, 0, sizeof(waiter));
+	htListItemInit(&(waiter.xStateListItem));
+	htListItemInit(&(waiter.xEventListItem));
+	htListSetItemOwner(&(waiter.xStateListItem), &waiter);
+	htListSetItemOwner(&(waiter.xEventListItem), &waiter);
+	waiter.uxPriority = 4U;
+	waiter.uxTaskState = HT_TASK_BLOCKED;
+	htListSetItemValue(&(waiter.xEventListItem), 0x05U | 0x02000000UL | HT_EVENT_LIST_ITEM_VALUE_IN_USE);
+	htListInsertEnd(&(eg_buf.xTasksWaitingForBits), &(waiter.xEventListItem));
+
+	rc = htEventGroupSetBitsFromISR(eg, 0x05U, &woken);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+	/* 仍在命令队列中等待守护任务执行，事件位与等待者尚未在 ISR 内直接变更 */
+	TEST_ASSERT_EQUAL(0U, htEventGroupGetBitsFromISR(eg));
+	TEST_ASSERT_EQUAL(HT_TASK_BLOCKED, waiter.uxTaskState);
+
+	(void)htTimerProcessStep(10U);
+	TEST_ASSERT_EQUAL(0x05U, htEventGroupGetBits(eg));
+	TEST_ASSERT_EQUAL(HT_TASK_READY, waiter.uxTaskState);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+	TEST_ASSERT_EQUAL(0U, s_isr_critical_nesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_timer.c");
 	RUN_TEST(test_oneshot_and_periodic_timers_fire_on_schedule);
 	RUN_TEST(test_timer_reset_change_period_and_dynamic_delete);
 	RUN_TEST(test_timer_survives_32bit_tick_wraparound_and_isr_commands);
+	RUN_TEST(test_periodic_timer_remaining_across_tick_wraparound_does_not_loop);
+	RUN_TEST(test_timer_pend_function_call_and_deferred_isr_event_bits);
 	return UnityEnd();
 }

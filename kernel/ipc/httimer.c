@@ -25,12 +25,22 @@ typedef enum {
 	HT_TIMER_CMD_RESET = 2U,
 	HT_TIMER_CMD_STOP = 3U,
 	HT_TIMER_CMD_CHANGE_PERIOD = 4U,
-	HT_TIMER_CMD_DELETE = 5U
+	HT_TIMER_CMD_DELETE = 5U,
+	HT_TIMER_CMD_EXECUTE_CALLBACK = 6U
 } htTimerCommandId_t;
 
 typedef struct htTimerCommand {
-	TickType_t xMessageValue; /**< Start/Reset 存命令时刻；ChangePeriod 存新周期 */
-	htTimer_t *pxTimer;
+	union {
+		struct {
+			TickType_t xMessageValue; /**< Start/Reset 存命令时刻；ChangePeriod 存新周期 */
+			htTimer_t *pxTimer;
+		} xTimer;
+		struct {
+			htPendedFunction_t pxCallback;
+			void *pvParameter1;
+			uint32_t ulParameter2;
+		} xCallback;
+	} u;
 	uint8_t ucCommand;
 } htTimerCommand_t;
 
@@ -117,7 +127,14 @@ static void prvFireTimer(htTimer_t *pxTimer, TickType_t xExpiryTime, TickType_t 
 
 static void prvProcessCommand(const htTimerCommand_t *pxCmd, TickType_t xNow)
 {
-	htTimer_t *pxTimer = pxCmd->pxTimer;
+	if (pxCmd->ucCommand == (uint8_t)HT_TIMER_CMD_EXECUTE_CALLBACK) {
+		if (pxCmd->u.xCallback.pxCallback != NULL) {
+			pxCmd->u.xCallback.pxCallback(pxCmd->u.xCallback.pvParameter1, pxCmd->u.xCallback.ulParameter2);
+		}
+		return;
+	}
+
+	htTimer_t *pxTimer = pxCmd->u.xTimer.pxTimer;
 	if (pxTimer == NULL) {
 		return;
 	}
@@ -125,7 +142,7 @@ static void prvProcessCommand(const htTimerCommand_t *pxCmd, TickType_t xNow)
 	switch ((htTimerCommandId_t)pxCmd->ucCommand) {
 		case HT_TIMER_CMD_START:
 		case HT_TIMER_CMD_RESET: {
-			const TickType_t xExpiry = pxCmd->xMessageValue + pxTimer->xTimerPeriodInTicks;
+			const TickType_t xExpiry = pxCmd->u.xTimer.xMessageValue + pxTimer->xTimerPeriodInTicks;
 			if ((int32_t)(xExpiry - xNow) <= 0) {
 				prvFireTimer(pxTimer, xExpiry, xNow);
 			} else {
@@ -138,8 +155,8 @@ static void prvProcessCommand(const htTimerCommand_t *pxCmd, TickType_t xNow)
 			pxTimer->ucActive = 0U;
 			break;
 		case HT_TIMER_CMD_CHANGE_PERIOD:
-			if (pxCmd->xMessageValue > 0U && pxCmd->xMessageValue <= (TickType_t)INT32_MAX) {
-				pxTimer->xTimerPeriodInTicks = pxCmd->xMessageValue;
+			if (pxCmd->u.xTimer.xMessageValue > 0U && pxCmd->u.xTimer.xMessageValue <= (TickType_t)INT32_MAX) {
+				pxTimer->xTimerPeriodInTicks = pxCmd->u.xTimer.xMessageValue;
 				prvInsertTimerInActiveList(pxTimer, xNow + pxTimer->xTimerPeriodInTicks, xNow);
 			}
 			break;
@@ -150,6 +167,7 @@ static void prvProcessCommand(const htTimerCommand_t *pxCmd, TickType_t xNow)
 				htPortFree(pxTimer);
 			}
 			break;
+		case HT_TIMER_CMD_EXECUTE_CALLBACK:
 		default:
 			break;
 	}
@@ -166,8 +184,9 @@ static BaseType_t prvSendCommand(
 	}
 
 	htTimerCommand_t xCmd;
-	xCmd.xMessageValue = xValue;
-	xCmd.pxTimer = pxTimer;
+	memset(&xCmd, 0, sizeof(xCmd));
+	xCmd.u.xTimer.xMessageValue = xValue;
+	xCmd.u.xTimer.pxTimer = pxTimer;
 	xCmd.ucCommand = (uint8_t)xCmdId;
 	return htQueueSend(s_xTimerQueue, &xCmd, xTicksToWait);
 }
@@ -183,8 +202,9 @@ static BaseType_t prvSendCommandFromISR(
 	}
 
 	htTimerCommand_t xCmd;
-	xCmd.xMessageValue = xValue;
-	xCmd.pxTimer = pxTimer;
+	memset(&xCmd, 0, sizeof(xCmd));
+	xCmd.u.xTimer.xMessageValue = xValue;
+	xCmd.u.xTimer.pxTimer = pxTimer;
 	xCmd.ucCommand = (uint8_t)xCmdId;
 	return htQueueSendFromISR(s_xTimerQueue, &xCmd, pxHigherPriorityTaskWoken);
 }
@@ -397,16 +417,72 @@ TaskHandle_t htTimerGetDaemonTaskHandle(void)
 	return s_xTimerTaskHandle;
 }
 
+BaseType_t htTimerIsServiceReady(void)
+{
+	return (s_ucTimerServiceInit != 0U && s_xTimerQueue != NULL) ? htTRUE : htFALSE;
+}
+
+BaseType_t htTimerPendFunctionCall(
+		htPendedFunction_t xFunctionToPend, void *pvParameter1, uint32_t ulParameter2, TickType_t xTicksToWait)
+{
+	if (xFunctionToPend == NULL) {
+		return htFAIL;
+	}
+	if (s_ucTimerServiceInit == 0U && htTimerInit() != htPASS) {
+		return htFAIL;
+	}
+
+	htTimerCommand_t xCmd;
+	memset(&xCmd, 0, sizeof(xCmd));
+	xCmd.u.xCallback.pxCallback = xFunctionToPend;
+	xCmd.u.xCallback.pvParameter1 = pvParameter1;
+	xCmd.u.xCallback.ulParameter2 = ulParameter2;
+	xCmd.ucCommand = (uint8_t)HT_TIMER_CMD_EXECUTE_CALLBACK;
+	return htQueueSend(s_xTimerQueue, &xCmd, xTicksToWait);
+}
+
+BaseType_t htTimerPendFunctionCallFromISR(htPendedFunction_t xFunctionToPend, void *pvParameter1, uint32_t ulParameter2,
+		BaseType_t *pxHigherPriorityTaskWoken)
+{
+	if (pxHigherPriorityTaskWoken != NULL) {
+		*pxHigherPriorityTaskWoken = htFALSE;
+	}
+	if (xFunctionToPend == NULL || s_ucTimerServiceInit == 0U || s_xTimerQueue == NULL) {
+		return htFAIL;
+	}
+
+	htTimerCommand_t xCmd;
+	memset(&xCmd, 0, sizeof(xCmd));
+	xCmd.u.xCallback.pxCallback = xFunctionToPend;
+	xCmd.u.xCallback.pvParameter1 = pvParameter1;
+	xCmd.u.xCallback.ulParameter2 = ulParameter2;
+	xCmd.ucCommand = (uint8_t)HT_TIMER_CMD_EXECUTE_CALLBACK;
+	return htQueueSendFromISR(s_xTimerQueue, &xCmd, pxHigherPriorityTaskWoken);
+}
+
 TickType_t htTimerProcessStep(TickType_t xNow)
 {
 	if (s_ucTimerServiceInit == 0U && htTimerInit() != htPASS) {
 		return htBLOCKED_INDEFINITELY;
 	}
 
-	/* 检测到 32 位 tick 回绕：先清完旧周期残留到期项，再切换溢出链表为当前链表。 */
+	/* 检测到 32 位 tick 回绕：先把旧当前链表全部迁入局部暂存链并立即切表，
+	   避免自动重载定时器重排期时插回尚未交换的旧链表引发死循环。 */
 	if (xNow < s_xLastProcessedTick) {
+		htList_t xExpiredTimers;
+		htListInit(&xExpiredTimers);
+
 		htListItem_t *pxHead;
 		while ((pxHead = htListGetHead(s_pxCurrentTimerList)) != NULL) {
+			htListRemove(pxHead);
+			htListInsertEnd(&xExpiredTimers, pxHead);
+		}
+
+		htList_t *pxSwap = s_pxCurrentTimerList;
+		s_pxCurrentTimerList = s_pxOverflowTimerList;
+		s_pxOverflowTimerList = pxSwap;
+
+		while ((pxHead = htListGetHead(&xExpiredTimers)) != NULL) {
 			htTimer_t *pxTimer = (htTimer_t *)htListGetItemOwner(pxHead);
 			const TickType_t xExpiry = htListGetItemValue(pxHead);
 			if (pxTimer != NULL) {
@@ -415,10 +491,6 @@ TickType_t htTimerProcessStep(TickType_t xNow)
 				htListRemove(pxHead);
 			}
 		}
-
-		htList_t *pxSwap = s_pxCurrentTimerList;
-		s_pxCurrentTimerList = s_pxOverflowTimerList;
-		s_pxOverflowTimerList = pxSwap;
 	}
 	s_xLastProcessedTick = xNow;
 

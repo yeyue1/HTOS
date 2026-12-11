@@ -17,6 +17,9 @@ typedef void *TimerHandle_t;
 /** @brief 软件定时器到期回调函数原型（在守护任务上下文中调用）。 */
 typedef void (*htTimerCallback_t)(TimerHandle_t xTimer);
 
+/** @brief 投递给定时器守护任务延迟执行的函数原型（用于 ISR 下半部处理）。 */
+typedef void (*htPendedFunction_t)(void *pvParameter1, uint32_t ulParameter2);
+
 /**
  * @brief 软件定时器控制块，公开布局供 htTimerCreateStatic() 静态分配使用。
  */
@@ -102,6 +105,33 @@ void htTimerSetTimerID(TimerHandle_t xTimer, void *pvNewID);
 const char *htTimerGetName(TimerHandle_t xTimer);
 /** @brief 获取软件定时器守护任务句柄。 */
 TaskHandle_t htTimerGetDaemonTaskHandle(void);
+
+/** @brief 查询软件定时器命令队列服务是否已初始化就绪。 */
+BaseType_t htTimerIsServiceReady(void);
+
+/**
+ * @brief 将任意回调委托给定时器守护任务（TmrSvc）在线程上下文延迟执行。
+ *
+ * @param[in] xFunctionToPend 待执行函数指针，不可为 NULL。
+ * @param[in] pvParameter1 传给回调的第 1 个指针参数。
+ * @param[in] ulParameter2 传给回调的第 2 个 32 位整型参数。
+ * @param[in] xTicksToWait 命令队列满时的最长阻塞等待 tick 数。
+ * @return 成功入队返回 htPASS，参数非法或队列满超时返回 htFAIL。
+ */
+BaseType_t htTimerPendFunctionCall(
+		htPendedFunction_t xFunctionToPend, void *pvParameter1, uint32_t ulParameter2, TickType_t xTicksToWait);
+
+/**
+ * @brief 从中断上下文以严格 O(1) 时间将下半部处理函数投递给定时器守护任务执行。
+ *
+ * @param[in] xFunctionToPend 待执行函数指针，不可为 NULL。
+ * @param[in] pvParameter1 传给回调的第 1 个指针参数。
+ * @param[in] ulParameter2 传给回调的第 2 个 32 位整型参数。
+ * @param[out] pxHigherPriorityTaskWoken 若唤醒了优先级更高的守护任务则写为 htTRUE，可为 NULL。
+ * @return 成功入队返回 htPASS，服务未初始化、参数非法或命令队列已满返回 htFAIL。
+ */
+BaseType_t htTimerPendFunctionCallFromISR(htPendedFunction_t xFunctionToPend, void *pvParameter1, uint32_t ulParameter2,
+		BaseType_t *pxHigherPriorityTaskWoken);
 
 /**
  * @brief 处理当前已入队的全部定时器命令并触发所有到期回调，返回距下一次到期的等待 tick 数。

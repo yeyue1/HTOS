@@ -1485,6 +1485,204 @@ static void test_transitive_mutex_priority_inheritance_and_timeout_rollback(void
 	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
 }
 
+/**
+ * @brief 验证 htSemaphoreTakeFromISR / htSemaphoreGiveFromISR 明确拒绝普通与递归互斥量句柄，不破坏锁状态。
+ */
+static void test_semaphore_from_isr_rejects_plain_and_recursive_mutexes(void)
+{
+	reset_test_state();
+	htTCB_t owner = {0};
+	initialise_current_task(&owner, 2U);
+
+	SemaphoreHandle_t m_plain = htSemaphoreCreateMutex();
+	SemaphoreHandle_t m_rec = htSemaphoreCreateRecursiveMutex();
+	TEST_ASSERT_NOT_NULL(m_plain);
+	TEST_ASSERT_NOT_NULL(m_rec);
+
+	BaseType_t woken = htTRUE;
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreTakeFromISR(m_plain, &woken));
+	TEST_ASSERT_EQUAL(htFALSE, woken);
+	TEST_ASSERT_EQUAL(1U, htSemaphoreGetCount(m_plain));
+
+	woken = htTRUE;
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreTakeFromISR(m_rec, &woken));
+	TEST_ASSERT_EQUAL(htFALSE, woken);
+	TEST_ASSERT_EQUAL(1U, htSemaphoreGetCount(m_rec));
+
+	/* 任务正常加锁后，ISR 侧 GiveFromISR 亦必须拒绝，不得改写 uxMessagesWaiting 或持有者。 */
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreTakeMutex(m_plain, 0U));
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreTakeRecursive(m_rec, 0U));
+
+	woken = htTRUE;
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreGiveFromISR(m_plain, &woken));
+	TEST_ASSERT_EQUAL(htFALSE, woken);
+	TEST_ASSERT_EQUAL(0U, htSemaphoreGetCount(m_plain));
+	TEST_ASSERT(htSemaphoreGetMutexHolder(m_plain) == (TaskHandle_t)&owner);
+
+	woken = htTRUE;
+	TEST_ASSERT_EQUAL(htFAIL, htSemaphoreGiveFromISR(m_rec, &woken));
+	TEST_ASSERT_EQUAL(htFALSE, woken);
+	TEST_ASSERT_EQUAL(0U, htSemaphoreGetCount(m_rec));
+	TEST_ASSERT(htSemaphoreGetMutexHolder(m_rec) == (TaskHandle_t)&owner);
+
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveMutex(m_plain));
+	TEST_ASSERT_EQUAL(htPASS, htSemaphoreGiveRecursive(m_rec));
+	htSemaphoreDelete(m_plain);
+	htSemaphoreDelete(m_rec);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+	TEST_ASSERT_EQUAL(0U, isr_critical_nesting);
+}
+
+static UBaseType_t s_deadlock_hook_calls;
+static TaskHandle_t s_deadlock_hook_task;
+static SemaphoreHandle_t s_deadlock_hook_mutex;
+static UBaseType_t s_deadlock_hook_crit_nesting;
+
+void htDeadlockHook(TaskHandle_t xTask, SemaphoreHandle_t xMutex)
+{
+	s_deadlock_hook_calls++;
+	s_deadlock_hook_task = xTask;
+	s_deadlock_hook_mutex = xMutex;
+	s_deadlock_hook_crit_nesting = uxCriticalNesting;
+}
+
+/**
+ * @brief K5：验证互斥量在线等待图成环检测拦截 1 跳自锁、2 跳 AB-BA 与 3 跳环形死锁，并在临界区外回调 htDeadlockHook。
+ */
+static void test_mutex_deadlock_detection_catches_self_abba_and_three_hop_cycles(void)
+{
+	reset_test_state();
+	s_deadlock_hook_calls = 0U;
+	s_deadlock_hook_task = NULL;
+	s_deadlock_hook_mutex = NULL;
+	s_deadlock_hook_crit_nesting = 99U;
+
+	SemaphoreHandle_t m1 = htSemaphoreCreateMutex();
+	SemaphoreHandle_t m2 = htSemaphoreCreateMutex();
+	SemaphoreHandle_t m3 = htSemaphoreCreateMutex();
+	htTCB_t task_a = {0};
+	htTCB_t task_b = {0};
+	htTCB_t task_c = {0};
+	BaseType_t rc;
+
+	TEST_ASSERT_NOT_NULL(m1);
+	TEST_ASSERT_NOT_NULL(m2);
+	TEST_ASSERT_NOT_NULL(m3);
+
+	/* 1) 1 跳非递归自锁：0 tick try-lock 仍返 htFAIL 且不调钩子；带超时阻塞请求立即返 htERR_DEADLOCK 并调钩子 */
+	initialise_current_task(&task_a, 2U);
+	rc = htSemaphoreTakeMutex(m1, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+
+	rc = htSemaphoreTakeMutex(m1, 0U);
+	TEST_ASSERT_EQUAL(htFAIL, rc);
+	TEST_ASSERT_EQUAL(0U, s_deadlock_hook_calls);
+
+	rc = htSemaphoreTakeMutex(m1, 10U);
+	TEST_ASSERT_EQUAL(htERR_DEADLOCK, rc);
+	TEST_ASSERT_EQUAL(1U, s_deadlock_hook_calls);
+	TEST_ASSERT(s_deadlock_hook_task == (TaskHandle_t)&task_a);
+	TEST_ASSERT(s_deadlock_hook_mutex == m1);
+	TEST_ASSERT_EQUAL(0U, s_deadlock_hook_crit_nesting);
+
+	/* 2) 2 跳 AB-BA：A 持 M1 等 M2，B 持 M2 尝试等 M1 -> 立即返 htERR_DEADLOCK 且不污染 A/B 优先级 */
+	initialise_current_task(&task_b, 4U);
+	rc = htSemaphoreTakeMutex(m2, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+
+	block_task_on(&(m2->xTasksWaitingToReceive), &task_a, 2U);
+	task_a.pxWaitingMutex = (htQUEUE_t *)m2;
+
+	pxCurrentTCB = &task_b;
+	rc = htSemaphoreTakeMutex(m1, htBLOCKED_INDEFINITELY);
+	TEST_ASSERT_EQUAL(htERR_DEADLOCK, rc);
+	TEST_ASSERT_EQUAL(2U, s_deadlock_hook_calls);
+	TEST_ASSERT(s_deadlock_hook_task == (TaskHandle_t)&task_b);
+	TEST_ASSERT(s_deadlock_hook_mutex == m1);
+	TEST_ASSERT_EQUAL(0U, s_deadlock_hook_crit_nesting);
+	TEST_ASSERT_EQUAL(2U, task_a.uxPriority);
+	TEST_ASSERT_NULL(task_b.pxWaitingMutex);
+
+	/* 3) 3 跳环形死锁：A(持M1)->等M2(B持)->等M3(C持)，C 尝试等 M1 -> 立即返 htERR_DEADLOCK */
+	initialise_current_task(&task_c, 5U);
+	rc = htSemaphoreTakeMutex(m3, 0U);
+	TEST_ASSERT_EQUAL(htPASS, rc);
+
+	block_task_on(&(m3->xTasksWaitingToReceive), &task_b, 4U);
+	task_b.pxWaitingMutex = (htQUEUE_t *)m3;
+
+	pxCurrentTCB = &task_c;
+	rc = htSemaphoreTakeMutex(m1, 20U);
+	TEST_ASSERT_EQUAL(htERR_DEADLOCK, rc);
+	TEST_ASSERT_EQUAL(3U, s_deadlock_hook_calls);
+	TEST_ASSERT(s_deadlock_hook_task == (TaskHandle_t)&task_c);
+	TEST_ASSERT_EQUAL(0U, s_deadlock_hook_crit_nesting);
+
+	htSemaphoreDelete(m3);
+	htSemaphoreDelete(m2);
+	htSemaphoreDelete(m1);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
+static QueueHandle_t s_delete_on_yield_q;
+
+static void prv_delete_queue_during_yield(void)
+{
+	if (s_delete_on_yield_q != NULL) {
+		QueueHandle_t q = s_delete_on_yield_q;
+		s_delete_on_yield_q = NULL;
+		htQueueDelete(q);
+	}
+}
+
+/**
+ * @brief K6：销毁存在阻塞等待者的队列或已持有互斥量时，安全唤醒等待者返回 htFAIL 并回退持有者继承优先级，零 UAF。
+ */
+static void test_queue_and_mutex_delete_wake_blocked_waiters_and_restore_owner_prio(void)
+{
+	reset_test_state();
+	QueueHandle_t q = htQueueCreate(2U, sizeof(int));
+	TEST_ASSERT_NOT_NULL(q);
+
+	htTCB_t rx_task = {0};
+	initialise_current_task(&rx_task, 3U);
+
+	/* rx_task 永久阻塞在空队列 q 上，yield 期间另一上下文删除 q：rx_task 必须立即返回 htFAIL 且不读已释放 q */
+	int out = 0;
+	s_delete_on_yield_q = q;
+	yield_observer = prv_delete_queue_during_yield;
+	const BaseType_t rx_rc = htQueueReceive(q, &out, htBLOCKED_INDEFINITELY);
+	yield_observer = NULL;
+	TEST_ASSERT_EQUAL(htFAIL, rx_rc);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, rx_task.uxTaskState);
+	TEST_ASSERT_EQUAL(0U, rx_task.ucWaitAborted);
+
+	/* 销毁正在被持有的互斥量：从 owner.pxHeldMutexList 摘除、回退继承优先级，并唤醒阻塞等待者 */
+	SemaphoreHandle_t m = htSemaphoreCreateMutex();
+	TEST_ASSERT_NOT_NULL(m);
+	htTCB_t owner = {0};
+	htTCB_t waiter = {0};
+	initialise_current_task(&owner, 1U);
+	const BaseType_t take_rc = htSemaphoreTakeMutex(m, 0U);
+	TEST_ASSERT_EQUAL(htPASS, take_rc);
+
+	block_task_on(&(m->xTasksWaitingToReceive), &waiter, 5U);
+	waiter.pxWaitingMutex = (htQUEUE_t *)m;
+	owner.uxPriority = 5U;
+	htListRemove(&(owner.xStateListItem));
+	htListInsertEnd(&(pxReadyTasksLists[5]), &(owner.xStateListItem));
+
+	pxCurrentTCB = &owner;
+	htSemaphoreDelete(m);
+
+	TEST_ASSERT_NULL(owner.pxHeldMutexList);
+	TEST_ASSERT_EQUAL(1U, owner.uxPriority);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, waiter.uxTaskState);
+	TEST_ASSERT_NULL(waiter.pxWaitingMutex);
+	TEST_ASSERT_EQUAL(1U, waiter.ucWaitAborted);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_queue.c");
@@ -1520,5 +1718,8 @@ int main(void)
 	RUN_TEST(test_nested_multi_mutex_out_of_order_disinheritance_and_set_prio);
 	RUN_TEST(test_queue_send_to_front_and_isr_symmetric_apis);
 	RUN_TEST(test_transitive_mutex_priority_inheritance_and_timeout_rollback);
+	RUN_TEST(test_semaphore_from_isr_rejects_plain_and_recursive_mutexes);
+	RUN_TEST(test_mutex_deadlock_detection_catches_self_abba_and_three_hop_cycles);
+	RUN_TEST(test_queue_and_mutex_delete_wake_blocked_waiters_and_restore_owner_prio);
 	return UnityEnd();
 }

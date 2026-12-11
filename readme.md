@@ -22,14 +22,15 @@ HTOS 是一个面向 ARM Cortex-M3 的轻量级学习型 RTOS 内核。它提供
 
 ### 队列与同步
 
-- FIFO / 优先插队队列：发送、`htQueueSendToFront()`、`htQueueReceive()`、查看（含 `htQueuePeekFromISR()`）、重置和删除。
+- FIFO / 优先插队队列：发送、`htQueueSendToFront()`、`htQueueReceive()`、查看（含 `htQueuePeekFromISR()`）、重置和**阻塞安全删除**（`htQueueDelete()` / `htSemaphoreDelete()` / `htEventGroupDelete()` / `htStreamBufferDelete()` / `htMessageBufferDelete()` 销毁前自动排空并唤醒所有阻塞等待任务，通过 `htTCB_t.ucWaitAborted` 令被唤醒任务立即返回失败而不解引用已释放控制块；删除被持有的互斥量时同步解链 `pxHeldMutexList` 并回退持有者继承优先级）。
 - 任务上下文支持 0 tick、有限超时和永久等待；有限等待接入调度器延时链表。
 - ISR 发送/接收/插队/覆盖写接口可返回是否唤醒更高优先级任务（`htQueueSendFromISR()`、`htQueueSendToFrontFromISR()`、`htQueueOverwriteFromISR()`、`htQueueReceiveFromISR()`）。
+- 软件定时器服务（`configUSE_TIMERS` / `kernel/include/httimer.h`）除单次与周期自动重载定时器外，还提供通用中断下半部延迟调用 `htTimerPendFunctionCall()` / `htTimerPendFunctionCallFromISR()`；开启定时器服务并初始化就绪后，`htEventGroupSetBitsFromISR()` 自动走 `O(1)` 命令入队将 `O(N)` 广播唤醒推迟至 `TmrSvc` 守护任务执行（未开启定时器时平滑回退为 ISR 内直接唤醒）。
 - `htQueueSpacesAvailable()` 查询剩余容量。
 - `htQueueOverwrite()` 与 `htQueueOverwriteFromISR()` 用于长度为 1 的数据队列，保留最新值，适合传感器快照和状态发布。
 - `htQueueCreateStatic()` 支持调用方提供队列控制块与数据区；二值/计数信号量和普通/递归互斥量也可静态创建。
 - 队列集（`configUSE_QUEUE_SETS`）：把多个队列/信号量聚成一个集合，一次等待其中任意一个有数据，见下文“队列集”一节（互斥量禁止加入队列集，避免破坏优先级继承链）。
-- 二值信号量、计数信号量；普通互斥量与递归互斥量均跟踪持有者、拒绝非持有者释放，并支持**多把互斥量嵌套持有与乱序释放、沿 `pxWaitingMutex` 链路的有限跳传递式优先级继承/超时传递回退**（以及继承期降基优先级保护与删任务孤儿锁自动释放）。
+- 二值信号量、计数信号量；普通互斥量与递归互斥量均跟踪持有者、拒绝非持有者释放，支持**多把互斥量嵌套持有与乱序释放、沿 `pxWaitingMutex` 链路的有限跳传递式优先级继承/超时传递回退**（含继承期降基优先级保护与删任务孤儿锁自动释放），并默认开启**在线等待图（WFG）死锁环路检测**（`configUSE_MUTEX_DEADLOCK_DETECT = 1`：阻塞入队前沿 `Owner -> pxWaitingMutex -> Owner` 做 `<= 16` 跳有界判环，主动拦截非递归自锁、双任务 AB-BA 及多跳环路死锁并返回 `htERR_DEADLOCK = -2`，可选在临界区外触发弱钩子 `htDeadlockHook(xTask, xMutex)`）。
 - 单生产者-单消费者（SPSC）流缓冲区与变长消息缓冲区（`configUSE_STREAM_BUFFERS` / `kernel/include/htstreambuf.h`）：支持触发水位批量唤醒、`size_t` 帧头边界保护、静态分配与 `FromISR` 接口。
 
 ### 内存与诊断
@@ -37,9 +38,9 @@ HTOS 是一个面向 ARM Cortex-M3 的轻量级学习型 RTOS 内核。它提供
 - 12 KiB 默认 TLSF 堆，按 8 字节 AAPCS 边界对齐，并将空闲链表指针叠加于空闲载荷区；利用硬件 `CLZ` / `RBIT` 实现 O(1) 尺寸类定位。
 - 分配大小溢出检查、非法指针防护、重复释放防护和相邻空闲块合并。
 - 释放前校验块的**物理前驱一致性**：`prev_phys_block` 必须满足 `prev + size(prev) == block`（或该块本身就是池内首块）。落在堆内的野指针（任务栈、数据缓冲区里的随机字节）几乎不可能满足该不变式，因此在进入空闲链表之前就被拒绝，不会把仍在使用的内存当作空闲块发出去。
-- `htGetFreeHeapSize()`、`htGetMinimumEverFreeHeapSize()`、`htGetTotalHeapSize()` 以及按需零常驻开销的 TLSF 堆碎片诊断接口 `htGetHeapStats()`（最大连续可分配块、已用/空闲块数、外部碎片率）与 `htHeapCheckIntegrity()`（物理链 + FL/SL 两级位图/空闲双向链一致性校验）；同时提供定长内存块池（`configUSE_BLOCK_POOL` / `kernel/include/htpool.h`），O(1) 零碎片确定性分配。
+- `htGetFreeHeapSize()`、`htGetMinimumEverFreeHeapSize()`、`htGetTotalHeapSize()` 以及按需零常驻开销的 TLSF 堆碎片诊断接口 `htGetHeapStats()`（最大连续可分配块、已用/空闲块数、外部碎片率）与**位图加速**的 `htHeapCheckIntegrity()`（利用 `fl_bitmap` / `sl_bitmap[fl]` + `tlsf_ffs` 跳过空桶，校核物理链与非空空闲桶双向链及空闲块总数一致性；4 KB 堆实板巡检的最长关中断临界区由全桶扫描的 `54 µs` 降至 `14 µs` 以内）；同时提供定长内存块池（`configUSE_BLOCK_POOL` / `kernel/include/htpool.h`），O(1) 零碎片确定性分配。
 - 固定容量任务心跳监督见 `kernel/include/htwatchdog.h`：注册任务后，各任务在有意义的进度点调用 `htWatchdogHeartbeat()`；监控任务仅在 `htWatchdogCheck()` 返回健康时刷新板级 IWDG。首轮检查只建立基线，空注册或任一任务漏报都不健康；删除被监控任务前必须先注销。该机制检查协作式进度，不保证任务结果正确。
-- 新建任务栈使用 `0xA5A5A5A5` 涂色，`htGetTaskStackHighWaterMark()` 返回历史最小剩余栈，单位为 word。
+- 新建任务栈（PSP）与主中断栈（MSP，`configISR_STACK_SIZE_WORDS` 默认 `256` word，自动避让 `_ebss` 静态区边界）均使用 `0xA5A5A5A5` 涂色，`htGetTaskStackHighWaterMark()` 与 `htGetISRStackHighWaterMark()` 分别返回任务栈与中断栈的历史最小剩余字数（Shell `sysinfo` 中实时输出 `msp_free=<N>w`）。
 - 控制台设备采用 C-OOD 虚函数表依赖倒置抽象（`kernel/include/htconsole.h`：`htConsoleOps_t` / `htConsoleDevice_t`）：BSP 通过 `board_get_console_device()` 暴露统一字符设备（含常规读写、恐慌路径 `writePanic` 与防日志穿插锁），应用层在 `main()` 中通过 `shellPortSetConsole()` / `mcd_htos_set_console()` 注入上层组件（未注入时平滑兼容原有弱符号钩子）。
 - 已修复并可选接入 **MCoreDump**（上游源码在 `third_party/mcoredump/`，OSAL 适配层在 `components/coredump/`，通过 `-DHTOS_USE_COREDUMP=ON` 开启，支持 HardFault 现场 `R0-R12/SP/LR/PC/xPSR` 与多任务栈 ELF CoreDump 输出）与 **LetterShell**（上游源码在 `third_party/lettershell/`，移植适配与命令表在 `components/shell/`，通过 `-DHTOS_USE_SHELL=ON` 开启，静态命令表零堆零 `printf`，事件驱动唤醒并内置 `sysinfo` / `ps` / `mem` / `lat` / `sched` / `led` / `coredump` 命令）。
 - 内核与移植层自身**不调用 `printf`**：诊断文字走 `htTrace()`、诊断数值走 `htTraceValue()`
@@ -70,7 +71,7 @@ HTOS 是一个面向 ARM Cortex-M3 的轻量级学习型 RTOS 内核。它提供
 
 计量点嵌在既有路径上，而不是另开采样：
 
-- `htEnterCritical()` 在 `uxCriticalNesting` 由 0 变 1 时读一次 `DWT->CYCCNT` 和调用点；`htExitCritical()` 在嵌套回落到 0 **之前**结算，所以嵌套临界区只统计最外层，且结算发生在 `cpsie i` 之前，不会把随后到来的中断算进这段临界区。
+- `htEnterCritical()` 在 `uxCriticalNesting` 由 0 变 1 时读一次 `DWT->CYCCNT` 和调用点；`htExitCritical()` 在嵌套回落到 0 **之前**结算，所以嵌套临界区只统计最外层，且结算发生在 `cpsie i` 之前，不会把随后到来的中断算进这段临界区。`htStartScheduler()` 在切入首个任务前自动调用 `htLatencyReset()` 清零启动初始化阶段的临界区统计，确保运行期读数纯粹反映稳态抖动。
 - `htTaskTickInc()` 在关中断之后取起始周期，在 `__enable_irq()` 之前结算。
 - 快照与复位用 `__get_PRIMASK()` / `__set_PRIMASK()` 直接关中断，**刻意不走 `htEnterCritical()`**，否则仪表会统计自己。
 
@@ -111,8 +112,8 @@ uint32_t ulTickUs = htLatencyCyclesToUs(snapshot.ulTickMaxCycles);
 `kernel/include/htconfig.h` 中的配置宏均已真正门控对应实现：包含 `configUSE_PREEMPTION`、
 `configUSE_TIME_SLICING`、`configUSE_BASEPRI_CRITICAL`、`configMAX_SYSCALL_INTERRUPT_PRIORITY`、
 `configUSE_TICKLESS_IDLE`、`configEXPECTED_IDLE_TIME_BEFORE_SLEEP`、`configUSE_IDLE_WFI`、
-`configMAX_PRIORITIES`、`configTOTAL_HEAP_SIZE`、`configMINIMAL_STACK_SIZE`、
-`configUSE_MUTEXES`、`configUSE_RECURSIVE_MUTEXES`、`configUSE_COUNTING_SEMAPHORES`、
+`configMAX_PRIORITIES`、`configTOTAL_HEAP_SIZE`、`configMINIMAL_STACK_SIZE`、`configISR_STACK_SIZE_WORDS`、
+`configUSE_MUTEXES`、`configUSE_RECURSIVE_MUTEXES`、`configUSE_MUTEX_DEADLOCK_DETECT`、`configUSE_DEADLOCK_HOOK`、`configUSE_COUNTING_SEMAPHORES`、
 `configUSE_TASK_NOTIFICATIONS`、`configUSE_QUEUE_SETS`、`configUSE_TIMERS`、
 `configUSE_EVENT_GROUPS`、`configUSE_BLOCK_POOL`、`configUSE_STREAM_BUFFERS`、`configSUPPORT_STATIC_ALLOCATION`、
 `configUSE_TRACE_FACILITY`、`configUSE_IDLE_HOOK`、`configCHECK_FOR_STACK_OVERFLOW`、
@@ -121,13 +122,14 @@ uint32_t ulTickUs = htLatencyCyclesToUs(snapshot.ulTickMaxCycles);
 `configUSE_SCHED_POLICY_EDF`、`configUSE_LATENCY_STATS`。
 `configCPU_CLOCK_HZ`（默认 72000000）用于将 DWT 与 SysTick 周期换算为微秒和滴答。
 
-两个常用钩子都是**弱符号**，不提供同名强符号也能编译通过，默认实现什么也不做：
+三个常用诊断钩子都是**弱符号**，不提供同名强符号也能编译通过，默认实现什么也不做：
 
 - `htTickHook()`：每毫秒在 SysTick 内部调用一次，此时中断屏蔽，因此必须短小、
   不得调用任何可能阻塞的 API。
 - `htMallocFailedHook(size_t)`：`htPortMalloc()` 因空间不足返回 NULL 时调用一次。
   纯静态配置（`configTOTAL_HEAP_SIZE` 为 0）下每次分配都必然失败，钩子同样会触发，
   正好暴露"以为有堆其实没有"的误用。
+- `htDeadlockHook(TaskHandle_t, SemaphoreHandle_t)`：当 `configUSE_MUTEX_DEADLOCK_DETECT` 与 `configUSE_DEADLOCK_HOOK` 均为 `1` 且在线等待图检测到互斥量死锁环路时，在退出临界区后调用一次，便于记录环路触发任务与目标互斥量。
 
 头文件末尾包含编译期配置审计：例如 `configUSE_STATS_FORMATTING_FUNCTIONS`、公平分享/EDF 策略及 mCoreDump 均要求 `configUSE_TRACE_FACILITY == 1`，`configUSE_RECURSIVE_MUTEXES == 1` 要求 `configUSE_MUTEXES == 1`，`configEXPECTED_IDLE_TIME_BEFORE_SLEEP` 在开启 Tickless 时必须 `>= 2`，避免错配静默失效。
 
@@ -358,7 +360,7 @@ if (remaining_words < 32U) {
 
 ### 栈溢出检测
 
-打开 `configCHECK_FOR_STACK_OVERFLOW` 后，内核在每次任务切换时检查被换下任务的栈底 4 个字是否仍为填充值 `0xA5A5A5A5`：
+打开 `configCHECK_FOR_STACK_OVERFLOW` 后，内核在每次任务切换时同时检查被换下任务栈（PSP）以及主中断栈（MSP）栈底 4 个字是否仍为填充值 `0xA5A5A5A5`（MSP 哨兵被踩穿时以 `xTask = NULL, pcTaskName = "ISR_MSP"` 触发钩子）：
 
 ```c
 void htStackOverflowHook(TaskHandle_t xTask, const char *pcTaskName)
@@ -428,7 +430,7 @@ python tests/run_tests.py --build --cc clang
 python tests/run_tests.py --clean
 ```
 
-也可在 `tests/` 目录使用 `make test`。主机回归包含 17 个测试套件，覆盖链表、TLSF 堆与碎片/完整性诊断、定长块池、队列/信号量/队列集、流/消息缓冲区、软件定时器、事件标志组、任务通知、静态对象、传递式与多互斥量嵌套优先级继承、删任务孤儿锁释放、调度器挂起期推迟节拍回放、挂起延时任务唤醒缓存刷新、有限超时、tick 回绕、任务状态转换、可插拔调度策略（固定优先级/公平分享/EDF）、实时性延迟统计、控制台设备依赖注入、MCoreDump ELF 生成、LetterShell CLI（含 `mem`）以及 Tickless Idle。
+也可在 `tests/` 目录使用 `make test`。主机回归包含 17 个测试套件，覆盖链表、TLSF 堆与位图加速碎片/完整性诊断、定长块池、队列/信号量/队列集、流/消息缓冲区、软件定时器与 `TmrSvc` 下半部延迟调用、事件标志组（含 `FromISR` O(1) 延迟广播）、任务通知、静态对象、传递式与多互斥量嵌套优先级继承、在线等待图（WFG）互斥量死锁检测、IPC 对象阻塞安全删除唤醒、删任务孤儿锁释放、调度器挂起期推迟节拍回放、挂起延时任务唤醒缓存刷新、有限超时、tick 回绕、任务状态转换、可插拔调度策略（固定优先级/公平分享/EDF）、实时性延迟统计、MSP 中断栈高水位与哨兵检测、控制台设备依赖注入、MCoreDump ELF 生成、LetterShell CLI（含 `mem` / `msp_free`）以及 Tickless Idle。
 
 统一构建入口在 `codex_build.toml`：
 
@@ -474,7 +476,7 @@ python scripts/check_comments.py kernel/include/httask.h kernel/core/httask.c
 HTOS/
 ├── kernel/                  # 100% HAL-free 内核领域层（CMake 独立子目标 htos_kernel）
 │   ├── include/             #   Public API 与配置（应用层/BSP 仅可见此目录）
-│   ├── private/             #   Private 内部头（htkernel_internal.h，编译期对外隔离）
+│   ├── private/             #   Private 内部头（htkernel_internal.h, htmutex_internal.h，编译期对外隔离）
 │   ├── core/                #   核心运行时：htos, htscheduler, httask, htlist, htutils
 │   ├── sched/               #   可插拔调度策略族：htschedpolicy, htschedfair, htschededf
 │   ├── ipc/                 #   同步通信对象：htqueue, htsemaphore, hteventgroup, htstreambuf, httimer
@@ -496,7 +498,7 @@ HTOS/
 
 - `main` 分支保留纯净 HAL-free 内核、`arch/`、`components/`、`third_party/` 与主机测试；`feat/f103-onboard-bringup` 分支额外包含 `bsp/stm32f103c8t6/`、`app/`、`vendor/` 与 CMake/Ninja 固件工程。
 - `arch/arm/cortex-m3/htPortContext.c` 已改为 GCC/Thumb 内联汇编，可直接由 `arm-none-eabi-gcc` 构建；CMSIS 核心头文件通过 `HT_PORT_CORE_HEADER` 覆盖，SRAM 栈地址检查默认关闭，启用时用 `HT_PORT_VALIDATE_STACK`、`HT_PORT_SRAM_START` 和 `HT_PORT_SRAM_END` 按链接脚本配置。
-- 普通互斥量与递归互斥量均已实现完整持有者校验、跨锁嵌套持有及乱序释放、沿 `pxWaitingMutex` 链路的传递式优先级继承/超时回退（上限 16 跳防环）以及删任务自动释放孤儿锁（`htTCB_t.pxHeldMutexList` / `pxWaitingMutex`）；当需要把“释放权交给另一任务”时，仍请使用二值信号量。
+- 普通互斥量与递归互斥量均已实现完整持有者校验、跨锁嵌套持有及乱序释放、沿 `pxWaitingMutex` 链路的传递式优先级继承/超时回退（上限 16 跳防环）、在线等待图死锁环主动拦截（返回 `htERR_DEADLOCK`）以及删任务/删锁自动解链与优先级回退（`htTCB_t.pxHeldMutexList` / `pxWaitingMutex`）；当需要把“释放权交给另一任务”时，仍请使用二值信号量。
 - 静态分配已覆盖任务、通用队列、二值/计数信号量、普通/递归互斥量、流/消息缓冲区、软件定时器、事件标志组与固定块池。
 - 软件定时器（`kernel/include/httimer.h`）、24 位事件标志组（`kernel/include/hteventgroup.h`）与 SPSC 流/消息缓冲区（`kernel/include/htstreambuf.h`）均通过对应开关门控，关闭时零开销。
 - `configGENERATE_RUN_TIME_STATS` 为 1 时，`htGetCPUUsage()`、`htGetIdleRunTimePercent()` 和

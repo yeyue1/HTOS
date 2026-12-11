@@ -154,4 +154,41 @@ static inline StackType_t *htPortInitialiseStack(StackType_t *pxTopOfStack, htPo
 	return pxTopOfStack;
 }
 
+#define HT_HOST_ISR_STACK_FILL_VALUE ((StackType_t)0xA5A5A5A5UL)
+
+static inline void htPortInitISRStack(void)
+{
+	uint32_t ulWords = (uint32_t)configISR_STACK_SIZE_WORDS;
+	if (ulWords > HT_HOST_ISR_STACK_MAX_WORDS) {
+		ulWords = HT_HOST_ISR_STACK_MAX_WORDS;
+	}
+	for (uint32_t i = 0U; i < ulWords; i++) {
+		htHostIsrStack[i] = HT_HOST_ISR_STACK_FILL_VALUE;
+	}
+	htHostIsrStackWords = ulWords;
+}
+
+static inline UBaseType_t htPortGetISRStackHighWaterMark(void)
+{
+	UBaseType_t uxUntouched = 0U;
+	while ((uxUntouched < (UBaseType_t)htHostIsrStackWords) &&
+			(htHostIsrStack[uxUntouched] == HT_HOST_ISR_STACK_FILL_VALUE)) {
+		uxUntouched++;
+	}
+	return uxUntouched;
+}
+
+static inline BaseType_t htPortCheckISRStackSentinel(void)
+{
+	if (htHostIsrStackWords < 4U) {
+		return htPASS;
+	}
+	for (uint32_t i = 0U; i < 4U; i++) {
+		if (htHostIsrStack[i] != HT_HOST_ISR_STACK_FILL_VALUE) {
+			return htFAIL;
+		}
+	}
+	return htPASS;
+}
+
 #endif /* HT_PORT_H */

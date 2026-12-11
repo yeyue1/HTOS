@@ -69,6 +69,10 @@ typedef struct htTaskControlBlock {
 	struct htQueueDefinition *pxHeldMutexList; /**< 当前持有的互斥量侵入式单链表，用于嵌套继承回退与删任务清理 */
 	struct htQueueDefinition *pxWaitingMutex; /**< 当前阻塞等待的互斥量指针，用于传递式优先级继承链追踪 */
 #endif
+#if (configUSE_STREAM_BUFFERS == 1)
+	struct htTaskControlBlock *volatile
+			*ppxStreamWaitSlot; /**< 当前阻塞等待的流/消息缓冲区等待槽指针，用于超时/挂起/删任务安全清理 */
+#endif
 #if (configUSE_TASK_NOTIFICATIONS == 1)
 	uint32_t ulNotifiedValue; /**< 32 位任务通知值 */
 #endif
@@ -84,6 +88,7 @@ typedef struct htTaskControlBlock {
 	uint8_t uxBasePriority; /**< 基础优先级，继承结束后用它恢复 uxPriority */
 	uint8_t uxTaskState; /**< 任务状态，取值为 htTaskStatus_t 之一 */
 	uint8_t ucStaticallyAllocated; /**< 非 0 表示 TCB 与栈由调用方提供，删除时不释放 */
+	uint8_t ucWaitAborted; /**< 非 0 表示所等待的 IPC 对象已被销毁强制唤醒，立即中止等待避免 UAF */
 #if (configUSE_TASK_NOTIFICATIONS == 1)
 	uint8_t uxNotificationStatus; /**< 任务通知状态 */
 #endif

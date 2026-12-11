@@ -153,6 +153,7 @@ static void test_shell_builtin_help_sysinfo_ps_and_lat(void)
 	prv_run_line("sysinfo\r");
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "=== HTOS System Info ==="));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "policy=fixed-priority"));
+	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "msp_free="));
 	TEST_ASSERT_NOT_NULL(strstr(s_tx_buf, "tickless sleeps="));
 
 	prv_run_line("ps\r");

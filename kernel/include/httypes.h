@@ -35,6 +35,8 @@ typedef uint32_t StackType_t;
 #define htPASS 0
 /** @brief 函数执行失败（超时、参数非法或资源不足）。 */
 #define htFAIL -1
+/** @brief 互斥量等待图成环（1 跳自锁或 AB-BA / 多跳循环等待），拒绝阻塞以避免死锁。 */
+#define htERR_DEADLOCK (-2)
 /** @brief 布尔真。 */
 #define htTRUE 1
 /** @brief 布尔假。 */

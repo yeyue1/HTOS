@@ -57,7 +57,55 @@ void htSchedRecordReadyPriority(UBaseType_t uxPriority);
 /** @brief 若指定优先级就绪链表为空，清除其在就绪位图中的对应位。 */
 void htSchedClearReadyPriorityIfEmpty(UBaseType_t uxPriority);
 
+/** @brief 标记 xEventListItem.xItemValue 正由事件标志组承载掩码/控制位，改优先级时禁止覆写。 */
+#define HT_EVENT_LIST_ITEM_VALUE_IN_USE ((TickType_t)0x80000000UL)
+
 /** @brief 清空 32 位就绪优先级位图。 */
 void htSchedResetReadyBitmap(void);
+
+/**
+ * @brief 在调用方已持临界区的前提下迁移任务当前生效优先级，并同步维护就绪表/位图与事件等待表。
+ *
+ * @note 若任务的 xEventListItem.xItemValue 置有 HT_EVENT_LIST_ITEM_VALUE_IN_USE（事件标志组占用），
+ *       则保持该链表项及其掩码/控制位原封不动，避免优先级继承或动态改优先级破坏事件等待状态。
+ */
+static inline void htTaskMoveToPriorityLocked(htTCB_t *pxTask, UBaseType_t uxPriority)
+{
+	if (pxTask == NULL || uxPriority >= configMAX_PRIORITIES) {
+		return;
+	}
+
+	const UBaseType_t uxOldPriority = pxTask->uxPriority;
+	const BaseType_t xEventValueInUse =
+			((htListGetItemValue(&(pxTask->xEventListItem)) & HT_EVENT_LIST_ITEM_VALUE_IN_USE) != 0U) ? htTRUE
+																									  : htFALSE;
+	htList_t *pxEventList = (xEventValueInUse == htFALSE) ? pxTask->xEventListItem.pxContainer : NULL;
+	const BaseType_t xTaskIsReady =
+			(pxTask->uxTaskState == HT_TASK_READY || pxTask->uxTaskState == HT_TASK_RUNNING) ? htTRUE : htFALSE;
+
+	if (xTaskIsReady == htTRUE) {
+		htListRemove(&(pxTask->xStateListItem));
+		htSchedClearReadyPriorityIfEmpty(uxOldPriority);
+	}
+	if (pxEventList != NULL) {
+		htListRemove(&(pxTask->xEventListItem));
+	}
+
+	pxTask->uxPriority = (uint8_t)uxPriority;
+#if (configUSE_TRACE_FACILITY == 1)
+	htListSetItemValue(&(pxTask->xAllListItem), configMAX_PRIORITIES - uxPriority);
+#endif
+	if (xEventValueInUse == htFALSE) {
+		htListSetItemValue(&(pxTask->xEventListItem), configMAX_PRIORITIES - uxPriority);
+	}
+	if (xTaskIsReady == htTRUE) {
+		htListSetItemValue(&(pxTask->xStateListItem), configMAX_PRIORITIES - uxPriority);
+		htListInsertEnd(&(pxReadyTasksLists[uxPriority]), &(pxTask->xStateListItem));
+		htSchedRecordReadyPriority(uxPriority);
+	}
+	if (pxEventList != NULL) {
+		htListInsert(pxEventList, &(pxTask->xEventListItem));
+	}
+}
 
 #endif /* HT_KERNEL_INTERNAL_H */

@@ -78,6 +78,11 @@ extern SysTick_Type htHostSysTick;
 #define SysTick_CTRL_ENABLE_Msk (1UL << 0U)
 #define SysTick_CTRL_COUNTFLAG_Msk (1UL << 16U)
 
+/** 主机侧模拟主栈（MSP / 中断栈）缓冲区，供 K9 水位与栈底哨兵单元测试跨编译单元共享。 */
+#define HT_HOST_ISR_STACK_MAX_WORDS 512U
+extern uint32_t htHostIsrStack[HT_HOST_ISR_STACK_MAX_WORDS];
+extern uint32_t htHostIsrStackWords;
+
 /** 两个内核异常号，与 ARM 的定义一致（系统异常用负数编号）。 */
 typedef enum { PendSV_IRQn = -2, SysTick_IRQn = -1 } IRQn_Type;
 

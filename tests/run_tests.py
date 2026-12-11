@@ -42,7 +42,7 @@ TEST_SPECS = {
         ],
     },
     "test_utils.out": {
-        "sources": ["test_utils.c", "unity.c", "../kernel/core/htutils.c"],
+        "sources": ["test_utils.c", "unity.c", "../kernel/core/htutils.c", "stubs/host_cmsis.c"],
     },
     "test_watchdog.out": {
         "sources": ["test_watchdog.c", "unity.c", "../kernel/diag/htwatchdog.c"],
@@ -85,11 +85,15 @@ TEST_SPECS = {
             "../kernel/sched/htschedpolicy.c",
             "../kernel/ipc/htqueue.c",
             "../kernel/ipc/htsemaphore.c",
+            "../kernel/ipc/htstreambuf.c",
+            "../kernel/ipc/hteventgroup.c",
             "../kernel/mm/htmem.c",
             "stubs/host_cmsis.c",
         ],
         "extra_flags": [
             "-DHTOS_HOST_TEST",
+            "-DconfigUSE_STREAM_BUFFERS=1",
+            "-DconfigUSE_EVENT_GROUPS=1",
             "-Wno-pointer-to-int-cast",
             "-Wno-int-to-pointer-cast",
             "-Istubs",
@@ -100,11 +104,13 @@ TEST_SPECS = {
             "test_timer.c",
             "unity.c",
             "../kernel/ipc/httimer.c",
+            "../kernel/ipc/hteventgroup.c",
             "../kernel/ipc/htqueue.c",
             "../kernel/core/htlist.c",
         ],
         "extra_flags": [
             "-DconfigUSE_TIMERS=1",
+            "-DconfigUSE_EVENT_GROUPS=1",
         ],
     },
     "test_eventgroup.out": {

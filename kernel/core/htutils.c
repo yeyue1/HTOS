@@ -7,6 +7,7 @@
  */
 #include "htutils.h"
 #include "httask.h"
+#include "htPort.h"
 
 /**
  * @brief 将毫秒换算成系统滴答数。
@@ -90,6 +91,11 @@ UBaseType_t htGetTaskStackHighWaterMark(TaskHandle_t xTask)
 		uxUntouchedWords++;
 	}
 	return uxUntouchedWords;
+}
+
+UBaseType_t htGetISRStackHighWaterMark(void)
+{
+	return htPortGetISRStackHighWaterMark();
 }
 
 /*
