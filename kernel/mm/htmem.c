@@ -1161,20 +1161,32 @@ BaseType_t htHeapCheckIntegrity(void)
 		result = htFAIL;
 	}
 
-	/* 2. 核验 FL/SL 两级位图与分离空闲双向链表，并与物理空闲块总数交叉比对。 */
+	/*
+	 * 2. 利用 FL/SL 两级位图硬件位扫描跳过全部空槽位（避免 8x16=128 次盲扫拉长关中断时间），
+	 *    仅核验非空分离空闲双向链表并与物理空闲块总数交叉比对。
+	 */
+	const unsigned int fl_valid_mask = (1U << (unsigned int)TLSF_FL_INDEX_COUNT) - 1U;
+	const unsigned int sl_valid_mask = (1U << (unsigned int)TLSF_SL_INDEX_COUNT) - 1U;
+	if ((result == htPASS) && ((g_tlsf_control.fl_bitmap & ~fl_valid_mask) != 0U)) {
+		result = htFAIL;
+	}
+
 	uint32_t list_free_blocks = 0U;
 	for (int fl = 0; (result == htPASS) && (fl < TLSF_FL_INDEX_COUNT); fl++) {
+		unsigned int sl_map = g_tlsf_control.sl_bitmap[fl];
 		const int fl_bit = ((g_tlsf_control.fl_bitmap & (1U << (unsigned int)fl)) != 0U) ? 1 : 0;
-		const int sl_nonzero = (g_tlsf_control.sl_bitmap[fl] != 0U) ? 1 : 0;
-		if (fl_bit != sl_nonzero) {
+		const int sl_nonzero = (sl_map != 0U) ? 1 : 0;
+		if ((fl_bit != sl_nonzero) || ((sl_map & ~sl_valid_mask) != 0U)) {
 			result = htFAIL;
 			break;
 		}
 
-		for (int sl = 0; (result == htPASS) && (sl < TLSF_SL_INDEX_COUNT); sl++) {
-			const int sl_bit = ((g_tlsf_control.sl_bitmap[fl] & (1U << (unsigned int)sl)) != 0U) ? 1 : 0;
+		while ((result == htPASS) && (sl_map != 0U)) {
+			const int sl = tlsf_ffs(sl_map);
+			sl_map &= (sl_map - 1U);
+
 			block_header_t *cur = g_tlsf_control.blocks[fl][sl];
-			if ((sl_bit != 0) != (cur != NULL)) {
+			if (cur == NULL) {
 				result = htFAIL;
 				break;
 			}

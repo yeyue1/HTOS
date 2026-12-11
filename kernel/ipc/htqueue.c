@@ -13,6 +13,7 @@
 #include "htscheduler.h"
 #include "htschedpolicy.h"
 #include "htkernel_internal.h"
+#include "htmutex_internal.h"
 
 /**
  * @brief 初始化一块已分配的队列结构，动态创建与静态创建共用。
@@ -230,7 +231,8 @@ static BaseType_t prvBlockCurrentTask(htList_t *pxEventList, TickType_t xTicksTo
 		}
 	}
 
-	/* 标记为阻塞态，随后由调用者让出 CPU。 */
+	/* 标记为阻塞态并清零销毁中止标志，随后由调用者让出 CPU。 */
+	pxCurrentTCB->ucWaitAborted = 0U;
 	pxCurrentTCB->uxTaskState = HT_TASK_BLOCKED;
 	return htPASS;
 }
@@ -342,6 +344,11 @@ static BaseType_t prvQueueGenericSend(
 		htExitCritical();
 		htTaskYield();
 
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return htFAIL;
+		}
+
 		if (xTicksToWait != htBLOCKED_INDEFINITELY) {
 			const TickType_t xElapsed = xTickCount - xStartTime;
 			if (xElapsed >= xTicksToWait) {
@@ -394,6 +401,11 @@ BaseType_t htQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTick
 		}
 		htExitCritical();
 		htTaskYield();
+
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return htFAIL;
+		}
 
 		if (xTicksToWait != htBLOCKED_INDEFINITELY) {
 			const TickType_t xElapsed = xTickCount - xStartTime;
@@ -657,10 +669,46 @@ BaseType_t htQueueReset(QueueHandle_t xQueue)
 }
 
 /**
- * @brief 删除队列并释放其占用的内存。
+ * @brief 排空被销毁队列/信号量的等待链表，将全部等待者标记为中止并唤醒回就绪态（须在临界区内调用）。
+ */
+static BaseType_t prvAbortQueueWaitListLocked(htList_t *pxEventList)
+{
+	BaseType_t xYieldRequired = htFALSE;
+	htListItem_t *pxItem;
+
+	while ((pxItem = htListGetHead(pxEventList)) != NULL) {
+		htTCB_t *pxTCB = (htTCB_t *)htListGetItemOwner(pxItem);
+		htListRemove(pxItem);
+		if (pxTCB == NULL) {
+			continue;
+		}
+
+		pxTCB->ucWaitAborted = 1U;
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+		pxTCB->pxWaitingMutex = NULL;
+#endif
+		htListRemove(&(pxTCB->xStateListItem));
+		if (pxTCB->uxPriority < configMAX_PRIORITIES) {
+			htListSetItemValue(&(pxTCB->xStateListItem), configMAX_PRIORITIES - pxTCB->uxPriority);
+			pxTCB->uxTaskState = HT_TASK_READY;
+			htListInsertEnd(&(pxReadyTasksLists[pxTCB->uxPriority]), &(pxTCB->xStateListItem));
+			htSchedRecordReadyPriority(pxTCB->uxPriority);
+			htSchedNotifyTaskEnqueued(pxTCB);
+			if (prvShouldYieldForUnblocked(pxTCB) == htTRUE) {
+				xYieldRequired = htTRUE;
+			}
+		}
+	}
+	return xYieldRequired;
+}
+
+/**
+ * @brief 删除队列/信号量/互斥量，安全唤醒残余阻塞任务并释放其占用的内存。
  *
  * @param[in] xQueue 队列句柄，可为 NULL。
  *
+ * @note 若删除时仍有任务阻塞在该对象上，所有等待者均被立即唤醒并返回 htFAIL，
+ *       且不会在唤醒后或原超时时刻解引用已释放的控制块。
  * @note 静态创建的队列只清字段、不释放内存，避免去释放用户自己的缓冲。
  * @note 参与队列集的句柄不会被真正删除：成员必须先 htQueueRemoveFromSet()，
  *       集合必须先摘空所有成员，否则调用被静默忽略（句柄仍然有效）。
@@ -670,35 +718,68 @@ void htQueueDelete(QueueHandle_t xQueue)
 {
 	htQUEUE_t *pxQueue = (htQUEUE_t *)xQueue;
 
-	if (pxQueue != NULL) {
+	if (pxQueue == NULL) {
+		return;
+	}
+
+	BaseType_t xYieldRequired = htFALSE;
+	uint8_t ucStatic = 0U;
+	int8_t *pcStorage = NULL;
+
+	htEnterCritical();
 #if (configUSE_QUEUE_SETS == 1)
-		htEnterCritical();
-		/* 还是集合的成员，或集合里还有成员时拒绝删除：前者会让集合留下悬空句柄，
-		 * 后者会让集合永远等不到这些成员的数据。检查与释放之间不允许插入其它操作。 */
-		if ((pxQueue->pxQueueSetContainer != NULL) ||
-				((pxQueue->ucIsQueueSet != 0U) && (pxQueue->uxQueueSetMembers > 0U))) {
-			htExitCritical();
-			return;
-		}
+	/* 还是集合的成员，或集合里还有成员时拒绝删除。 */
+	if ((pxQueue->pxQueueSetContainer != NULL) ||
+			((pxQueue->ucIsQueueSet != 0U) && (pxQueue->uxQueueSetMembers > 0U))) {
 		htExitCritical();
+		return;
+	}
 #endif
 
-		if (pxQueue->ucStaticallyAllocated != 0U) {
-			pxQueue->pcHead = NULL;
-			pxQueue->pcWriteTo = NULL;
-			pxQueue->uxMessagesWaiting = 0U;
-			pxQueue->uxLength = 0U;
-			pxQueue->uxItemSize = 0U;
-			return;
-		}
+	if (prvAbortQueueWaitListLocked(&(pxQueue->xTasksWaitingToSend)) == htTRUE) {
+		xYieldRequired = htTRUE;
+	}
+	if (prvAbortQueueWaitListLocked(&(pxQueue->xTasksWaitingToReceive)) == htTRUE) {
+		xYieldRequired = htTRUE;
+	}
 
-		/* 动态创建时先释放消息存储区，再释放队列结构。 */
-		if (pxQueue->pcHead != NULL) {
-			htPortFree(pxQueue->pcHead);
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
+	if ((pxQueue->ucQueueType == htQUEUE_TYPE_MUTEX || pxQueue->ucQueueType == htQUEUE_TYPE_RECURSIVE_MUTEX) &&
+			pxQueue->u.xMutex.xTaskHandle != NULL) {
+		htTCB_t *pxOwner = pxQueue->u.xMutex.xTaskHandle;
+		htQUEUE_t **ppxCur = &(pxOwner->pxHeldMutexList);
+		while (*ppxCur != NULL) {
+			if (*ppxCur == pxQueue) {
+				*ppxCur = pxQueue->u.xMutex.pxNextHeldMutex;
+				pxQueue->u.xMutex.pxNextHeldMutex = NULL;
+				break;
+			}
+			ppxCur = &((*ppxCur)->u.xMutex.pxNextHeldMutex);
 		}
+		pxQueue->u.xMutex.xTaskHandle = NULL;
+		pxQueue->u.xMutex.uxRecursiveCallCount = 0U;
+		htMutexRecalculateChainLocked(pxOwner);
+	}
+#endif
 
-		/* 释放队列结构本身。 */
+	ucStatic = pxQueue->ucStaticallyAllocated;
+	pcStorage = pxQueue->pcHead;
+	pxQueue->pcHead = NULL;
+	pxQueue->pcWriteTo = NULL;
+	pxQueue->uxMessagesWaiting = 0U;
+	pxQueue->uxLength = 0U;
+	pxQueue->uxItemSize = 0U;
+	htExitCritical();
+
+	if (ucStatic == 0U) {
+		if (pcStorage != NULL) {
+			htPortFree(pcStorage);
+		}
 		htPortFree(pxQueue);
+	}
+
+	if (xYieldRequired == htTRUE) {
+		htTaskYield();
 	}
 }
 
@@ -743,6 +824,11 @@ BaseType_t htQueuePeek(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksTo
 		}
 		htExitCritical();
 		htTaskYield();
+
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return htFAIL;
+		}
 
 		if (xTicksToWait != htBLOCKED_INDEFINITELY) {
 			const TickType_t xElapsed = xTickCount - xStartTime;

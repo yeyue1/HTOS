@@ -302,10 +302,12 @@ void board_console_init(void)
  * @warning 超时（HAL_TIMEOUT）不重试：HAL_UART_Transmit() 不会告诉你已经有多少
  *          字节移出了移位寄存器，从头重发会让前缀在总线上重复一遍。
  */
-static void prv_console_tx(const char *text, uint32_t length)
+static uint32_t prv_console_tx(const char *text, uint32_t length)
 {
+	uint32_t written = 0U;
+
 	if ((text == NULL) || (length == 0U)) {
-		return;
+		return 0U;
 	}
 
 #if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
@@ -313,7 +315,7 @@ static void prv_console_tx(const char *text, uint32_t length)
 
 	if (prv_console_can_lock() != 0U) {
 		if (htSemaphoreTakeRecursive(s_console_tx_mutex, (TickType_t)BOARD_CONSOLE_TX_TIMEOUT_MS) != htPASS) {
-			return;
+			return 0U;
 		}
 		locked = 1U;
 	}
@@ -332,6 +334,7 @@ static void prv_console_tx(const char *text, uint32_t length)
 		if (next_head != s_tx_tail) {
 			s_tx_ring[s_tx_head] = (uint8_t)text[index];
 			s_tx_head = next_head;
+			written++;
 			/* 拉高 RS485 方向脚并关闭 TCIE，开启 TXEIE 由中断逐字节移出。 */
 			BOARD_CONSOLE_DE_GPIO_PORT->BSRR = (uint32_t)BOARD_CONSOLE_DE_PIN;
 			BOARD_CONSOLE_UART->CR1 &= ~USART_CR1_TCIE;
@@ -360,6 +363,9 @@ static void prv_console_tx(const char *text, uint32_t length)
 	if (status != HAL_BUSY) {
 		HAL_GPIO_WritePin(BOARD_CONSOLE_DE_GPIO_PORT, BOARD_CONSOLE_DE_PIN, GPIO_PIN_RESET);
 	}
+	if (status == HAL_OK) {
+		written = length;
+	}
 #endif
 
 #if (configUSE_RECURSIVE_MUTEXES == 1) && (configSUPPORT_STATIC_ALLOCATION == 1)
@@ -367,6 +373,7 @@ static void prv_console_tx(const char *text, uint32_t length)
 		(void)htSemaphoreGiveRecursive(s_console_tx_mutex);
 	}
 #endif
+	return written;
 }
 
 void board_console_lock(void)
@@ -468,7 +475,30 @@ void board_console_putc(char c)
 {
 	char byte = c;
 
-	prv_console_tx(&byte, 1U);
+	(void)prv_console_tx(&byte, 1U);
+}
+
+static uint32_t prv_console_write_chunked(const char *text, uint32_t length)
+{
+	uint32_t total = 0U;
+
+	if ((text == NULL) || (length == 0U)) {
+		return 0U;
+	}
+
+	/* HAL_UART_Transmit() 的长度参数是 uint16_t，长缓冲区必须切块。 */
+	while (length > 0U) {
+		const uint32_t chunk = (length > 0xFFFFU) ? 0xFFFFU : length;
+		const uint32_t sent = prv_console_tx(text, chunk);
+
+		total += sent;
+		if (sent < chunk) {
+			break;
+		}
+		text += chunk;
+		length -= chunk;
+	}
+	return total;
 }
 
 /**
@@ -479,18 +509,7 @@ void board_console_putc(char c)
  */
 void board_console_write(const char *text, uint32_t length)
 {
-	if ((text == NULL) || (length == 0U)) {
-		return;
-	}
-
-	/* HAL_UART_Transmit() 的长度参数是 uint16_t，长缓冲区必须切块。 */
-	while (length > 0U) {
-		uint32_t chunk = (length > 0xFFFFU) ? 0xFFFFU : length;
-
-		prv_console_tx(text, chunk);
-		text += chunk;
-		length -= chunk;
-	}
+	(void)prv_console_write_chunked(text, length);
 }
 
 void board_console_write_panic(const char *text, uint32_t length)
@@ -555,8 +574,7 @@ static size_t prv_console_dev_write(void *pvCtx, const char *pcData, size_t uxLe
 	if ((pcData == NULL) || (uxLen == 0U)) {
 		return 0U;
 	}
-	board_console_write(pcData, (uint32_t)uxLen);
-	return uxLen;
+	return (size_t)prv_console_write_chunked(pcData, (uint32_t)uxLen);
 }
 
 #if (BOARD_CONSOLE_RX_ENABLE == 1)

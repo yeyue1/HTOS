@@ -10,6 +10,9 @@
 #include "htschedpolicy.h"
 #include "httask.h"
 #include "htkernel_internal.h"
+#if (configUSE_TIMERS == 1)
+#include "httimer.h"
+#endif
 
 #if (configUSE_EVENT_GROUPS == 1)
 
@@ -51,7 +54,8 @@ static BaseType_t prvSetBitsLocked(htEventGroup_t *pxGroup, EventBits_t uxBitsTo
 
 			htTCB_t *pxTCB = (htTCB_t *)htListGetItemOwner(pxItem);
 			htListRemove(pxItem);
-			htListSetItemValue(pxItem, uxSnapshotBits | HT_EVENT_CONTROL_UNBLOCKED);
+			/* 保持 HT_EVENT_LIST_ITEM_VALUE_IN_USE 直至任务恢复运行读取完快照，防止唤醒间隙被优先级继承覆写。 */
+			htListSetItemValue(pxItem, uxSnapshotBits | HT_EVENT_CONTROL_UNBLOCKED | HT_EVENT_LIST_ITEM_VALUE_IN_USE);
 
 			if (pxTCB != NULL && pxTCB->uxPriority < configMAX_PRIORITIES) {
 				htListRemove(&(pxTCB->xStateListItem));
@@ -138,7 +142,7 @@ EventBits_t htEventGroupWaitBits(EventGroupHandle_t xEventGroup, EventBits_t uxB
 		return uxReturn;
 	}
 
-	EventBits_t uxControl = uxBitsToWaitFor;
+	EventBits_t uxControl = uxBitsToWaitFor | HT_EVENT_LIST_ITEM_VALUE_IN_USE;
 	if (xClearOnExit != htFALSE) {
 		uxControl |= HT_EVENT_CONTROL_CLEAR_ON_EXIT;
 	}
@@ -165,9 +169,15 @@ EventBits_t htEventGroupWaitBits(EventGroupHandle_t xEventGroup, EventBits_t uxB
 		}
 	}
 
+	pxCurrentTCB->ucWaitAborted = 0U;
 	pxCurrentTCB->uxTaskState = HT_TASK_BLOCKED;
 	htExitCritical();
 	htTaskYield();
+
+	if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+		pxCurrentTCB->ucWaitAborted = 0U;
+		return 0U;
+	}
 
 	htEnterCritical();
 	const EventBits_t uxEventValue = htListGetItemValue(&(pxCurrentTCB->xEventListItem));
@@ -209,6 +219,13 @@ EventBits_t htEventGroupSetBits(EventGroupHandle_t xEventGroup, EventBits_t uxBi
 	return uxResult;
 }
 
+#if (configUSE_TIMERS == 1)
+static void prvEventGroupDeferredSetBitsCallback(void *pvEventGroup, uint32_t ulBitsToSet)
+{
+	(void)htEventGroupSetBits((EventGroupHandle_t)pvEventGroup, (EventBits_t)ulBitsToSet);
+}
+#endif
+
 BaseType_t htEventGroupSetBitsFromISR(
 		EventGroupHandle_t xEventGroup, EventBits_t uxBitsToSet, BaseType_t *pxHigherPriorityTaskWoken)
 {
@@ -220,6 +237,14 @@ BaseType_t htEventGroupSetBitsFromISR(
 	if (pxGroup == NULL || (uxBitsToSet & ~HT_EVENT_BITS_MASK) != 0U) {
 		return htFAIL;
 	}
+
+#if (configUSE_TIMERS == 1)
+	/* 定时器服务已就绪时走严格 O(1) 命令入队，将 O(N) 广播唤醒移出 ISR 上下文。 */
+	if (htTimerIsServiceReady() == htTRUE) {
+		return htTimerPendFunctionCallFromISR(prvEventGroupDeferredSetBitsCallback, (void *)xEventGroup,
+				(uint32_t)uxBitsToSet, pxHigherPriorityTaskWoken);
+	}
+#endif
 
 	const UBaseType_t uxSavedStatus = htEnterCriticalFromISR();
 	const BaseType_t xWoken = prvSetBitsLocked(pxGroup, uxBitsToSet, NULL);
@@ -280,11 +305,46 @@ void htEventGroupDelete(EventGroupHandle_t xEventGroup)
 		return;
 	}
 
-	if (pxGroup->ucStaticallyAllocated != 0U) {
-		pxGroup->uxEventBits = 0U;
-		return;
+	BaseType_t xHigherPriorityWoken = htFALSE;
+	uint8_t ucStatic = 0U;
+
+	htEnterCritical();
+	htListItem_t *pxItem;
+	while ((pxItem = htListGetHead(&(pxGroup->xTasksWaitingForBits))) != NULL) {
+		htTCB_t *pxTCB = (htTCB_t *)htListGetItemOwner(pxItem);
+		htListRemove(pxItem);
+		if (pxTCB == NULL) {
+			continue;
+		}
+		pxTCB->ucWaitAborted = 1U;
+		htListSetItemValue(pxItem, configMAX_PRIORITIES - pxTCB->uxPriority);
+		htListRemove(&(pxTCB->xStateListItem));
+		if (pxTCB->uxPriority < configMAX_PRIORITIES) {
+			htListSetItemValue(&(pxTCB->xStateListItem), configMAX_PRIORITIES - pxTCB->uxPriority);
+			pxTCB->uxTaskState = HT_TASK_READY;
+			htListInsertEnd(&(pxReadyTasksLists[pxTCB->uxPriority]), &(pxTCB->xStateListItem));
+			htSchedRecordReadyPriority(pxTCB->uxPriority);
+			htSchedNotifyTaskEnqueued(pxTCB);
+			if (pxCurrentTCB == NULL || pxTCB->uxPriority > pxCurrentTCB->uxPriority) {
+				xHigherPriorityWoken = htTRUE;
+			}
+		}
 	}
-	htPortFree(pxGroup);
+	ucStatic = pxGroup->ucStaticallyAllocated;
+	pxGroup->uxEventBits = 0U;
+	htExitCritical();
+
+	if (ucStatic == 0U) {
+		htPortFree(pxGroup);
+	}
+
+#if (configUSE_PREEMPTION == 1)
+	if (xHigherPriorityWoken == htTRUE) {
+		htTaskYield();
+	}
+#else
+	(void)xHigherPriorityWoken;
+#endif
 }
 
 #endif /* configUSE_EVENT_GROUPS == 1 */

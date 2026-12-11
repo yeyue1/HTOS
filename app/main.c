@@ -255,9 +255,6 @@ static void prv_panic_report_hex(const char *key, uint32_t value, const char *su
 	board_console_write_panic(line, (uint32_t)(cursor - line));
 }
 
-#if (configUSE_LATENCY_STATS == 1)
-#endif
-
 /* -------------------------------------------------------------------------- */
 /* 内核诊断出口：接管三个弱钩子，全部写 RS485 控制台                          */
 /* -------------------------------------------------------------------------- */
@@ -354,7 +351,11 @@ static void prv_boot_banner(void)
 	prv_report(" SYSCLK       = ", board_clock_get_sysclk_hz(), " Hz (HSE 8 MHz, PLL x9)\r\n");
 	prv_report(" PCLK1/USART3 = ", board_clock_get_pclk1_hz(), " Hz\r\n");
 	prv_report(" TICK RATE    = ", (uint32_t)configTICK_RATE_HZ, " Hz (SysTick, only tick source)\r\n");
+#if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
+	prv_report(" APP TASKS    = ", 4U, " (blink 1 Hz, logger 500 ms, watchdog 500 ms, shell) + idle\r\n");
+#else
 	prv_report(" APP TASKS    = ", 3U, " (blink 1 Hz, logger 500 ms, watchdog 500 ms) + idle\r\n");
+#endif
 	prv_report(" HEAP         = ", (uint32_t)configTOTAL_HEAP_SIZE, " B TLSF pool (malloc disabled)\r\n");
 	prv_report(" CLOCK STATUS = ", board_clock_status(), " (0 = every HAL step OK)\r\n");
 
@@ -529,6 +530,10 @@ int main(void)
 {
 	board_clock_init();
 	board_console_init();
+#if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
+	/* 尽早注入恐慌控制台设备，确保启动初始化早期触发 HardFault 也能直走裸串口通路。 */
+	mcd_htos_set_console(board_get_console_device());
+#endif
 	board_led_init();
 
 	prv_boot_banner();
@@ -568,13 +573,11 @@ int main(void)
 
 #if (defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)) || (defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1))
 	{
-		const htConsoleDevice_t *console_dev = board_get_console_device();
 #if defined(HTOS_USE_COREDUMP) && (HTOS_USE_COREDUMP == 1)
-		mcd_htos_set_console(console_dev);
 		(void)mcd_htos_init();
 #endif
 #if defined(HTOS_USE_SHELL) && (HTOS_USE_SHELL == 1)
-		shellPortSetConsole(console_dev);
+		shellPortSetConsole(board_get_console_device());
 		if ((shellPortInit() != 0) || (shellPortCreateTask() != 0)) {
 			s_last_error = APP_ERR_SHELL;
 			prv_fatal("shell task", s_last_error);

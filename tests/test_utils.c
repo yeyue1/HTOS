@@ -20,6 +20,7 @@
 
 #include "httask.h"
 #include "htutils.h"
+#include "htPort.h"
 
 /**
  * @brief 主机测试用的当前任务指针。
@@ -84,6 +85,29 @@ static void test_time_conversions_do_not_overflow_intermediate_math(void)
 }
 
 /**
+ * @brief K9：验证主栈（MSP / 中断栈）涂色初始化、栈底连续高水位计数与 4 字栈底哨兵损坏检测。
+ */
+static void test_isr_stack_high_water_mark_and_sentinel_check(void)
+{
+	htHostIsrStackWords = 0U;
+	TEST_ASSERT_EQUAL(0U, htGetISRStackHighWaterMark());
+
+	htPortInitISRStack();
+	TEST_ASSERT_EQUAL(configISR_STACK_SIZE_WORDS, htGetISRStackHighWaterMark());
+	TEST_ASSERT_EQUAL(htPASS, htPortCheckISRStackSentinel());
+
+	/* 模拟中断压栈触碰到第 40 字（栈顶往下压到偏移 40）：栈底仍有 40 字未触碰 */
+	htHostIsrStack[40] = 0x12345678UL;
+	TEST_ASSERT_EQUAL(40U, htGetISRStackHighWaterMark());
+	TEST_ASSERT_EQUAL(htPASS, htPortCheckISRStackSentinel());
+
+	/* 写穿栈底前 4 字哨兵：哨兵检测必须返回 htFAIL */
+	htHostIsrStack[2] = 0xDEADBEEFUL;
+	TEST_ASSERT_EQUAL(2U, htGetISRStackHighWaterMark());
+	TEST_ASSERT_EQUAL(htFAIL, htPortCheckISRStackSentinel());
+}
+
+/**
  * @brief 套件入口：注册并顺序执行本文件全部用例。
  *
  * @return UnityEnd() 的返回值，即失败的用例数；0 表示全部通过。
@@ -94,5 +118,6 @@ int main(void)
 	RUN_TEST(test_stack_high_water_mark_counts_untouched_words);
 	RUN_TEST(test_stack_high_water_mark_rejects_invalid_task);
 	RUN_TEST(test_time_conversions_do_not_overflow_intermediate_math);
+	RUN_TEST(test_isr_stack_high_water_mark_and_sentinel_check);
 	return UnityEnd();
 }

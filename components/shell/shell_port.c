@@ -268,7 +268,9 @@ int shellSysInfoCmd(int argc, char *argv[])
 	prv_out_u32((uint32_t)htGetFreeHeapSize());
 	prv_out_str(" heap_min=");
 	prv_out_u32((uint32_t)htGetMinimumEverFreeHeapSize());
-	prv_out_str("\r\n");
+	prv_out_str(" msp_free=");
+	prv_out_u32((uint32_t)htGetISRStackHighWaterMark());
+	prv_out_str("w\r\n");
 
 #if (configUSE_TICKLESS_IDLE != 0)
 	prv_out_str("tickless sleeps=");

@@ -4,7 +4,7 @@
 
 ## 目录结构
 
-`run_tests.py` 是 Windows/Linux 共用的唯一测试入口，会以 `-Werror` 编译并运行列表、队列、信号量、递归互斥量、任务通知、静态对象、堆分配器、任务状态机和栈监控的主机回归测试。当前套件包含 247 个断言。
+`run_tests.py` 是 Windows/Linux 共用的唯一测试入口，会以 `-Werror` 编译并运行全部 **17 套**主机回归测试（覆盖链表、调度器与推迟节拍回放、任务与通知、可插拔调度策略 Fixed/Fair-Share/EDF、队列/信号量/嵌套与传递优先级继承互斥量/队列集、24 位事件标志组、SPSC 流/消息缓冲区、软件定时器、TLSF 动态堆与碎片自检、定长内存块池、实时延迟仪表、任务心跳看门狗、Tickless Idle、LetterShell 与 mCoreDump）。
 
 ## 使用方法
 
@@ -53,5 +53,4 @@ int main(void) {
 - Windows Clang：验证测试入口和代码的跨平台性。
 - clang-format、clang-tidy、cppcheck：失败时直接阻断 CI。
 
-CI 还会使用 `tests/stubs` 中的最小 CMSIS 边界对 Cortex-M 系统封装、任务、调度器和工具代码做语法和警告检查，并用 Clang 的 `arm-none-eabi` 目标验证 GCC/Thumb 上下文切换端口。
-这些 stub 只用于编译门禁，不模拟硬件；仓库目前未包含完整的厂商 HAL 和板级链接工程。
+CI 还会使用 `tests/stubs` 中的最小 CMSIS 边界对 Cortex-M 端口与内核做静态分析（`clang-format`、`clang-tidy`、`cppcheck`、HAL-free 边界扫描），并在 `feat` 分支执行 `arm-none-eabi-gcc` Debug / Release / All-Features 交叉编译矩阵（含 ROM/RAM 体积预算门禁）。

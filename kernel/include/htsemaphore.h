@@ -91,10 +91,10 @@ SemaphoreHandle_t htSemaphoreCreateRecursiveMutexStatic(htQUEUE_t *pxQueueBuffer
 TaskHandle_t htSemaphoreGetMutexHolder(SemaphoreHandle_t xMutex);
 
 /**
- * @brief 删除信号量并释放其占用的资源。
+ * @brief 删除信号量/互斥量并释放其占用的资源。
  *
  * @param[in] xSemaphore 信号量句柄。
- * @warning 删除前必须保证没有任务阻塞在该信号量上，否则那些任务将永远得不到唤醒。
+ * @note 若删除时仍有任务阻塞在该信号量/互斥量上，将被安全唤醒并使其获取接口返回 htFAIL。
  */
 void htSemaphoreDelete(SemaphoreHandle_t xSemaphore);
 
@@ -173,5 +173,15 @@ BaseType_t htSemaphoreGiveRecursive(SemaphoreHandle_t xSemaphore);
  * @return 当前计数值；句柄为 NULL 时返回 0。
  */
 UBaseType_t htSemaphoreGetCount(SemaphoreHandle_t xSemaphore);
+
+#if (configUSE_MUTEX_DEADLOCK_DETECT == 1) && (configUSE_DEADLOCK_HOOK == 1)
+/**
+ * @brief 互斥量死锁拦截钩子（弱符号，在临界区外调用）。
+ *
+ * @param[in] xTask 即将触发死锁环的当前任务句柄。
+ * @param[in] xMutex 本次尝试阻塞获取的互斥量句柄。
+ */
+void htDeadlockHook(TaskHandle_t xTask, SemaphoreHandle_t xMutex);
+#endif
 
 #endif /* HT_SEMAPHORE_H */

@@ -70,6 +70,13 @@ uint64_t htGetRunTimeCounter(void);
  */
 UBaseType_t htGetTaskStackHighWaterMark(TaskHandle_t xTask);
 
+/**
+ * @brief 读取主栈（MSP / 中断处理栈）自调度器启动以来尚未被触碰的栈底高水位余量。
+ *
+ * @return 未被触碰的栈单元数（StackType_t word）；尚未初始化时返回 0。
+ */
+UBaseType_t htGetISRStackHighWaterMark(void);
+
 /* ------------------------------------------------------------------ */
 /* 3. 时间换算                                                          */
 /* ------------------------------------------------------------------ */

@@ -95,6 +95,89 @@ StackType_t *htPortInitialiseStack(StackType_t *pxTopOfStack, htPortTaskCode_t p
 /* TCB 的第一个字段是 pxTopOfStack，下面的汇编直接按这个布局取栈顶。 */
 extern htTCB_t *pxCurrentTCB;
 
+#define HT_PORT_ISR_STACK_FILL_VALUE ((StackType_t)0xA5A5A5A5UL)
+#define HT_PORT_VTOR_REG_ADDR ((uintptr_t)0xE000ED08UL)
+
+/* 链接脚本导出的 .bss 末尾符号（弱引用兼容自定义链接脚本），防止 MSP 涂色越过静态数据区。 */
+extern uint32_t _ebss __attribute__((weak));
+
+static StackType_t *s_pxIsrStackBottom __attribute__((used)) = NULL;
+static UBaseType_t s_uxIsrStackWords = 0U;
+
+void htPortInitISRStack(void)
+{
+	uint32_t ulMspTop32 = 0U;
+	uintptr_t ulCurrentSp = 0U;
+
+	/*
+	 * 用内联汇编做两次字加载读取向量表首项初始 MSP：STM32F103 复位后 SCB->VTOR 默认为 0x00000000
+	 * （硬件别名映射到 0x08000000 Flash 首地址），C 层直接解引用 0 地址会触发编译器空指针优化陷阱。
+	 */
+	__asm volatile("ldr %0, [%1]\n"
+				   "ldr %0, [%0]\n"
+			: "=&r"(ulMspTop32)
+			: "r"((uint32_t)HT_PORT_VTOR_REG_ADDR));
+	__asm volatile("mov %0, sp" : "=r"(ulCurrentSp));
+
+	const uintptr_t ulMspTopAddr = (uintptr_t)ulMspTop32;
+	const uintptr_t ulWantedBytes = (uintptr_t)configISR_STACK_SIZE_WORDS * sizeof(StackType_t);
+	if ((ulMspTopAddr == 0U) || (ulMspTopAddr <= ulWantedBytes)) {
+		return;
+	}
+
+	uintptr_t ulBottomAddr = (ulMspTopAddr - ulWantedBytes) & ~(uintptr_t)(sizeof(StackType_t) - 1U);
+	const uintptr_t ulEbssAddr = (uintptr_t)(&_ebss);
+	if ((ulEbssAddr != 0U) && (ulEbssAddr < ulMspTopAddr) && (ulBottomAddr < ulEbssAddr)) {
+		ulBottomAddr = (ulEbssAddr + (sizeof(StackType_t) - 1U)) & ~(uintptr_t)(sizeof(StackType_t) - 1U);
+	}
+
+	/* 预留当前活动 SP 以下 16 字节安全裕量，且至少能完整涂写栈底 4 字哨兵后才激活监控。 */
+	uintptr_t ulSafePaintEnd =
+			(ulCurrentSp > 16U) ? ((ulCurrentSp - 16U) & ~(uintptr_t)(sizeof(StackType_t) - 1U)) : 0U;
+	if (ulSafePaintEnd > ulMspTopAddr) {
+		ulSafePaintEnd = ulMspTopAddr;
+	}
+	if ((ulSafePaintEnd < (ulBottomAddr + (4U * sizeof(StackType_t)))) || (ulMspTopAddr <= ulBottomAddr)) {
+		return;
+	}
+
+	StackType_t *pxBottom = (StackType_t *)ulBottomAddr;
+	const UBaseType_t uxTotalWords = (UBaseType_t)((ulMspTopAddr - ulBottomAddr) / sizeof(StackType_t));
+	const UBaseType_t uxPaintWords = (UBaseType_t)((ulSafePaintEnd - ulBottomAddr) / sizeof(StackType_t));
+
+	for (UBaseType_t uxIdx = 0U; uxIdx < uxPaintWords; uxIdx++) {
+		pxBottom[uxIdx] = HT_PORT_ISR_STACK_FILL_VALUE;
+	}
+
+	s_pxIsrStackBottom = pxBottom;
+	s_uxIsrStackWords = uxTotalWords;
+}
+
+UBaseType_t htPortGetISRStackHighWaterMark(void)
+{
+	if ((s_pxIsrStackBottom == NULL) || (s_uxIsrStackWords == 0U)) {
+		return 0U;
+	}
+	UBaseType_t uxUntouched = 0U;
+	while ((uxUntouched < s_uxIsrStackWords) && (s_pxIsrStackBottom[uxUntouched] == HT_PORT_ISR_STACK_FILL_VALUE)) {
+		uxUntouched++;
+	}
+	return uxUntouched;
+}
+
+BaseType_t htPortCheckISRStackSentinel(void)
+{
+	if ((s_pxIsrStackBottom == NULL) || (s_uxIsrStackWords < 4U)) {
+		return htPASS;
+	}
+	for (UBaseType_t uxIdx = 0U; uxIdx < 4U; uxIdx++) {
+		if (s_pxIsrStackBottom[uxIdx] != HT_PORT_ISR_STACK_FILL_VALUE) {
+			return htFAIL;
+		}
+	}
+	return htPASS;
+}
+
 /**
  * @brief 装载复位时的 MSP，并通过 SVC 进入第一个任务。
  *
@@ -115,6 +198,16 @@ __attribute__((naked, used, noinline)) void vPortStartFirstTask(void)
 				   "ldr r0, [r0]\n"
 				   "ldr r0, [r0]\n"
 				   "msr msp, r0\n"
+				   "ldr r1, =s_pxIsrStackBottom\n"
+				   "ldr r1, [r1]\n"
+				   "cbz r1, 2f\n"
+				   "ldr r2, =0xA5A5A5A5\n"
+				   "3:\n"
+				   "cmp r1, r0\n"
+				   "bhs 2f\n"
+				   "str r2, [r1], #4\n"
+				   "b 3b\n"
+				   "2:\n"
 				   "movs r0, #0\n"
 				   "msr basepri, r0\n"
 				   "cpsie i\n"

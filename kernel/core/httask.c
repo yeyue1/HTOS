@@ -19,6 +19,7 @@
 #include "htkernel_internal.h"
 #if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 #include "htqueue.h"
+#include "htmutex_internal.h"
 #endif
 #include <string.h>
 
@@ -58,41 +59,22 @@ static void prvResetNextTaskUnblockTime(void)
 	xNextTaskUnblockTime = (pxHead != NULL) ? htListGetItemValue(pxHead) : htBLOCKED_INDEFINITELY;
 }
 
-#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
-#define HT_TASK_MUTEX_CHAIN_MAX_DEPTH 16U
-
-static void prvMoveTaskToPriorityLocked(htTCB_t *pxTask, UBaseType_t uxPriority)
+#if (configUSE_STREAM_BUFFERS == 1)
+/**
+ * @brief 当阻塞在流/消息缓冲区上的任务发生超时、挂起或删除时，同步清空双向等待槽指针。
+ */
+static void prvClearStreamWaitSlotLocked(htTCB_t *pxTCB)
 {
-	if (pxTask == NULL || uxPriority >= configMAX_PRIORITIES) {
-		return;
-	}
-	const UBaseType_t uxOldPriority = pxTask->uxPriority;
-	htList_t *pxEventList = pxTask->xEventListItem.pxContainer;
-	const BaseType_t xTaskIsReady =
-			(pxTask->uxTaskState == HT_TASK_READY || pxTask->uxTaskState == HT_TASK_RUNNING) ? htTRUE : htFALSE;
-
-	if (xTaskIsReady == htTRUE) {
-		htListRemove(&(pxTask->xStateListItem));
-		htSchedClearReadyPriorityIfEmpty(uxOldPriority);
-	}
-	if (pxEventList != NULL) {
-		htListRemove(&(pxTask->xEventListItem));
-	}
-	pxTask->uxPriority = (uint8_t)uxPriority;
-#if (configUSE_TRACE_FACILITY == 1)
-	htListSetItemValue(&(pxTask->xAllListItem), configMAX_PRIORITIES - uxPriority);
-#endif
-	htListSetItemValue(&(pxTask->xEventListItem), configMAX_PRIORITIES - uxPriority);
-	if (xTaskIsReady == htTRUE) {
-		htListSetItemValue(&(pxTask->xStateListItem), configMAX_PRIORITIES - uxPriority);
-		htListInsertEnd(&(pxReadyTasksLists[uxPriority]), &(pxTask->xStateListItem));
-		htSchedRecordReadyPriority(uxPriority);
-	}
-	if (pxEventList != NULL) {
-		htListInsert(pxEventList, &(pxTask->xEventListItem));
+	if (pxTCB != NULL && pxTCB->ppxStreamWaitSlot != NULL) {
+		if (*(pxTCB->ppxStreamWaitSlot) == pxTCB) {
+			*(pxTCB->ppxStreamWaitSlot) = NULL;
+		}
+		pxTCB->ppxStreamWaitSlot = NULL;
 	}
 }
+#endif
 
+#if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 /**
  * @brief 等待者因删除/挂起离队后，沿互斥量等待链重算持有者优先级（须在临界区内调用）。
  */
@@ -101,39 +83,7 @@ static void prvRecalculateMutexChainOnWaiterRemoved(htQUEUE_t *pxWaitMutex)
 	if (pxWaitMutex == NULL) {
 		return;
 	}
-	htTCB_t *pxStart = pxWaitMutex->u.xMutex.xTaskHandle;
-	htTCB_t *pxCur = pxStart;
-
-	for (UBaseType_t uxDepth = 0U; uxDepth < HT_TASK_MUTEX_CHAIN_MAX_DEPTH && pxCur != NULL; uxDepth++) {
-		UBaseType_t uxTargetPriority = (UBaseType_t)pxCur->uxBasePriority;
-		if (uxTargetPriority >= configMAX_PRIORITIES) {
-			uxTargetPriority = configMAX_PRIORITIES - 1U;
-		}
-		for (htQUEUE_t *pxMutex = pxCur->pxHeldMutexList; pxMutex != NULL;
-				pxMutex = pxMutex->u.xMutex.pxNextHeldMutex) {
-			htListItem_t *pxHead = htListGetHead(&(pxMutex->xTasksWaitingToReceive));
-			if (pxHead != NULL) {
-				const htTCB_t *pxTopWaiter = (const htTCB_t *)htListGetItemOwner(pxHead);
-				if (pxTopWaiter != NULL && pxTopWaiter->uxPriority > uxTargetPriority) {
-					uxTargetPriority = pxTopWaiter->uxPriority;
-				}
-			}
-		}
-		if (pxCur->uxPriority == uxTargetPriority) {
-			break;
-		}
-		prvMoveTaskToPriorityLocked(pxCur, uxTargetPriority);
-
-		htQUEUE_t *pxNextMutex = pxCur->pxWaitingMutex;
-		if (pxNextMutex == NULL) {
-			break;
-		}
-		htTCB_t *pxNextOwner = pxNextMutex->u.xMutex.xTaskHandle;
-		if (pxNextOwner == NULL || pxNextOwner == pxCur || pxNextOwner == pxStart) {
-			break;
-		}
-		pxCur = pxNextOwner;
-	}
+	htMutexRecalculateChainLocked(pxWaitMutex->u.xMutex.xTaskHandle);
 }
 
 /**
@@ -799,32 +749,8 @@ void htTaskPrioritySet(TaskHandle_t xTask, UBaseType_t uxNewPriority)
 #endif
 
 	if (uxOldPriority != uxEffectiveNewPriority) {
-		if (pxTCB->uxTaskState == HT_TASK_READY || pxTCB->uxTaskState == HT_TASK_RUNNING) {
-			htListRemove(&(pxTCB->xStateListItem));
-			htSchedClearReadyPriorityIfEmpty(uxOldPriority);
-		}
-
-		/* 若正挂在某个事件等待链表上，先摘下来，稍后按新优先级重新插入。 */
-		htList_t *pxEventList = (htList_t *)pxTCB->xEventListItem.pxContainer;
-		if (pxEventList != NULL) {
-			htListRemove(&(pxTCB->xEventListItem));
-		}
-
-		/* 更新当前生效优先级，并同步链表项的值。 */
-		pxTCB->uxPriority = (uint8_t)uxEffectiveNewPriority;
-#if (configUSE_TRACE_FACILITY == 1)
-		htListSetItemValue(&(pxTCB->xAllListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
-#endif
-		htListSetItemValue(&(pxTCB->xEventListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
-
-		if (pxTCB->uxTaskState == HT_TASK_READY || pxTCB->uxTaskState == HT_TASK_RUNNING) {
-			htListSetItemValue(&(pxTCB->xStateListItem), configMAX_PRIORITIES - uxEffectiveNewPriority);
-			htListInsertEnd(&(pxReadyTasksLists[uxEffectiveNewPriority]), &(pxTCB->xStateListItem));
-			htSchedRecordReadyPriority(uxEffectiveNewPriority);
-		}
-		if (pxEventList != NULL) {
-			htListInsert(pxEventList, &(pxTCB->xEventListItem));
-		}
+		/* 统一复用优先级迁移原语，同步维护就绪表/位图并保护事件标志组的 xEventListItem。 */
+		htTaskMoveToPriorityLocked(pxTCB, uxEffectiveNewPriority);
 
 		/* 降低了当前任务优先级，或有更高优先级任务变为就绪，都需要切换。 */
 		if (pxCurrentTCB != NULL && ((pxTCB == pxCurrentTCB && uxEffectiveNewPriority < uxOldPriority) ||
@@ -869,6 +795,9 @@ void htTaskSuspend(TaskHandle_t xTaskToSuspend)
 		prvResetNextTaskUnblockTime();
 	}
 	htListRemove(&(pxTCB->xEventListItem));
+#if (configUSE_STREAM_BUFFERS == 1)
+	prvClearStreamWaitSlotLocked(pxTCB);
+#endif
 #if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 	if (pxWaitingMutex != NULL) {
 		prvRecalculateMutexChainOnWaiterRemoved(pxWaitingMutex);
@@ -1350,6 +1279,9 @@ void htTaskCheckDelayedTasks(void)
 				htListRemove(pxItem);
 				/* 超时唤醒时也必须从队列/信号量等待列表中摘除。 */
 				htListRemove(&(pxTCB->xEventListItem));
+#if (configUSE_STREAM_BUFFERS == 1)
+				prvClearStreamWaitSlotLocked(pxTCB);
+#endif
 #if (configUSE_MUTEXES == 1) || (configUSE_RECURSIVE_MUTEXES == 1)
 				pxTCB->pxWaitingMutex = NULL;
 #endif
@@ -1513,6 +1445,9 @@ void htTaskDelete(TaskHandle_t xTaskToDelete)
 		prvResetNextTaskUnblockTime();
 	}
 	htListRemove(&(pxTCB->xEventListItem));
+#if (configUSE_STREAM_BUFFERS == 1)
+	prvClearStreamWaitSlotLocked(pxTCB);
+#endif
 #if (configUSE_TRACE_FACILITY == 1)
 	htListRemove(&(pxTCB->xAllListItem));
 #endif

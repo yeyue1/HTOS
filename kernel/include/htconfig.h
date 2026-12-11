@@ -162,6 +162,14 @@
 #define configCHECK_FOR_STACK_OVERFLOW 1
 #endif
 
+/**
+ * Cortex-M3 主栈（MSP / 中断处理栈）监控深度（单位 StackType_t word，默认 256 word = 1 KB，
+ * 与标准链接脚本 _Min_Stack_Size = 0x400 一致）。用于 MSP 栈底哨兵涂色与高水位扫描。
+ */
+#ifndef configISR_STACK_SIZE_WORDS
+#define configISR_STACK_SIZE_WORDS 256U
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 4. 钩子函数                                                         */
 /* ------------------------------------------------------------------ */
@@ -188,6 +196,14 @@
 #define configUSE_MALLOC_FAILED_HOOK 0
 #endif
 
+/**
+ * 1 = 互斥量在线等待图成环检测命中死锁时，在临界区外调用一次弱符号 htDeadlockHook(xTask, xMutex)。
+ * 应用层可覆盖该钩子打印故障日志或触发 CoreDump。
+ */
+#ifndef configUSE_DEADLOCK_HOOK
+#define configUSE_DEADLOCK_HOOK 1
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 5. 功能开关                                                         */
 /* ------------------------------------------------------------------ */
@@ -200,6 +216,14 @@
 /** 1 = 提供递归互斥量接口，并启用其优先级继承逻辑。 */
 #ifndef configUSE_RECURSIVE_MUTEXES
 #define configUSE_RECURSIVE_MUTEXES 1
+#endif
+
+/**
+ * 1 = 在互斥量阻塞入队前执行有界 O(16) 等待图成环检测（拦截 1 跳非递归自锁与 AB-BA / N 跳循环死锁），
+ * 命中时拒绝阻塞并返回 htERR_DEADLOCK（零额外常驻 RAM 开销）。
+ */
+#ifndef configUSE_MUTEX_DEADLOCK_DETECT
+#define configUSE_MUTEX_DEADLOCK_DETECT 1
 #endif
 
 /** 1 = 提供计数信号量接口（htSemaphoreCreateCounting 系列）。 */

@@ -26,7 +26,7 @@ Checks: >
 
 WarningsAsErrors: ''
 
-HeaderFilterRegex: '^(include|kernel|portable|board|app)/.*'
+HeaderFilterRegex: '^(kernel/include|kernel/private|arch|bsp|components|app)/.*'
 
 CheckOptions:
   - key: readability-function-size.LineThreshold

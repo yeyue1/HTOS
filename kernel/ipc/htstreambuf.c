@@ -158,6 +158,7 @@ static BaseType_t prvBlockWaitingTask(htTCB_t *volatile *ppxWaitSlot, TickType_t
 	htListRemove(&(pxCurrentTCB->xEventListItem));
 
 	*ppxWaitSlot = pxCurrentTCB;
+	pxCurrentTCB->ppxStreamWaitSlot = ppxWaitSlot;
 
 	if (xTicksToWait != htBLOCKED_INDEFINITELY) {
 		const TickType_t xTimeToWake = xTickCount + xTicksToWait;
@@ -172,6 +173,7 @@ static BaseType_t prvBlockWaitingTask(htTCB_t *volatile *ppxWaitSlot, TickType_t
 		}
 	}
 
+	pxCurrentTCB->ucWaitAborted = 0U;
 	pxCurrentTCB->uxTaskState = HT_TASK_BLOCKED;
 	return htPASS;
 }
@@ -184,6 +186,9 @@ static htTCB_t *prvUnblockWaitingTask(htTCB_t *volatile *ppxWaitSlot)
 	}
 
 	*ppxWaitSlot = NULL;
+	if (pxTCB->ppxStreamWaitSlot == ppxWaitSlot) {
+		pxTCB->ppxStreamWaitSlot = NULL;
+	}
 	if (pxTCB->uxPriority >= configMAX_PRIORITIES) {
 		return NULL;
 	}
@@ -293,21 +298,37 @@ void htStreamBufferDelete(StreamBufferHandle_t xStreamBuffer)
 		return;
 	}
 
-	if ((pxSB->ucFlags & HT_STREAM_FLAG_STATIC) != 0U) {
-		pxSB->pucBuffer = NULL;
-		pxSB->uxLength = 0U;
-		pxSB->uxBytesAvailable = 0U;
-		pxSB->uxHead = 0U;
-		pxSB->uxTail = 0U;
-		pxSB->pxTaskWaitingToReceive = NULL;
-		pxSB->pxTaskWaitingToSend = NULL;
-		return;
+	htEnterCritical();
+	if (pxSB->pxTaskWaitingToReceive != NULL) {
+		pxSB->pxTaskWaitingToReceive->ucWaitAborted = 1U;
+	}
+	htTCB_t *pxWokenRx = prvUnblockWaitingTask(&(pxSB->pxTaskWaitingToReceive));
+	if (pxSB->pxTaskWaitingToSend != NULL) {
+		pxSB->pxTaskWaitingToSend->ucWaitAborted = 1U;
+	}
+	htTCB_t *pxWokenTx = prvUnblockWaitingTask(&(pxSB->pxTaskWaitingToSend));
+	const BaseType_t xYield =
+			(prvShouldYieldForWoken(pxWokenRx) == htTRUE || prvShouldYieldForWoken(pxWokenTx) == htTRUE) ? htTRUE
+																										 : htFALSE;
+	const uint8_t ucFlags = pxSB->ucFlags;
+	uint8_t *pucStorage = pxSB->pucBuffer;
+	pxSB->pucBuffer = NULL;
+	pxSB->uxLength = 0U;
+	pxSB->uxBytesAvailable = 0U;
+	pxSB->uxHead = 0U;
+	pxSB->uxTail = 0U;
+	htExitCritical();
+
+	if ((ucFlags & HT_STREAM_FLAG_STATIC) == 0U) {
+		if (pucStorage != NULL) {
+			htPortFree(pucStorage);
+		}
+		htPortFree(pxSB);
 	}
 
-	if (pxSB->pucBuffer != NULL) {
-		htPortFree(pxSB->pucBuffer);
+	if (xYield == htTRUE) {
+		htTaskYield();
 	}
-	htPortFree(pxSB);
 }
 
 BaseType_t htStreamBufferReset(StreamBufferHandle_t xStreamBuffer)
@@ -392,9 +413,17 @@ size_t htStreamBufferSend(
 		htExitCritical();
 		htTaskYield();
 
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return 0U;
+		}
+
 		htEnterCritical();
 		if (pxSB->pxTaskWaitingToSend == pxCurrentTCB) {
 			pxSB->pxTaskWaitingToSend = NULL;
+		}
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ppxStreamWaitSlot == &(pxSB->pxTaskWaitingToSend)) {
+			pxCurrentTCB->ppxStreamWaitSlot = NULL;
 		}
 		htExitCritical();
 
@@ -477,9 +506,17 @@ size_t htStreamBufferReceive(
 		htExitCritical();
 		htTaskYield();
 
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ucWaitAborted != 0U) {
+			pxCurrentTCB->ucWaitAborted = 0U;
+			return 0U;
+		}
+
 		htEnterCritical();
 		if (pxSB->pxTaskWaitingToReceive == pxCurrentTCB) {
 			pxSB->pxTaskWaitingToReceive = NULL;
+		}
+		if (pxCurrentTCB != NULL && pxCurrentTCB->ppxStreamWaitSlot == &(pxSB->pxTaskWaitingToReceive)) {
+			pxCurrentTCB->ppxStreamWaitSlot = NULL;
 		}
 		htExitCritical();
 

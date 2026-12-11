@@ -104,6 +104,12 @@ void htStartScheduler(void)
 	uxPendedTicks = 0U;
 
 	htPortSetupInterruptPriorities();
+	htPortInitISRStack();
+
+#if (configUSE_LATENCY_STATS == 1)
+	/* 清零调度器启动前一次性建堆/建任务的初始化抖动，仅计量运行期真实实时性指标。 */
+	htLatencyReset();
+#endif
 
 	/* 更新系统状态为运行中并选出真正的最高优先级首个任务。 */
 	xSchedulerState = HT_SCHEDULER_RUNNING;
@@ -252,8 +258,11 @@ void htTaskSwitchContext(void)
 	}
 
 #if (configCHECK_FOR_STACK_OVERFLOW > 0)
-	/* 换下之前先确认它没有写崩自己的栈 */
+	/* 换下之前先确认当前任务栈与中断主栈（MSP）均未写穿栈底哨兵 */
 	htTaskCheckStackSentinel(pxCurrentTCB);
+	if (htPortCheckISRStackSentinel() != htPASS) {
+		htStackOverflowHook(NULL, "ISR_MSP");
+	}
 #endif
 
 	/* 具体选谁由当前策略决定：内核只认策略接口，不认识任何具体算法。 */

@@ -70,6 +70,8 @@ option(HTOS_USE_TIMERS "Compile software timer service (configUSE_TIMERS=1)" OFF
 option(HTOS_USE_EVENT_GROUPS "Compile 24-bit event groups (configUSE_EVENT_GROUPS=1)" OFF)
 option(HTOS_USE_BLOCK_POOL "Compile deterministic fixed-size block pool (configUSE_BLOCK_POOL=1)" OFF)
 option(HTOS_USE_STREAM_BUFFERS "Compile SPSC stream and message buffers (configUSE_STREAM_BUFFERS=1)" OFF)
+option(HTOS_USE_FAIR_SHARE "Compile Fair-Share scheduling policy (configUSE_SCHED_POLICY_FAIR_SHARE=1)" OFF)
+option(HTOS_USE_EDF "Compile Earliest-Deadline-First scheduling policy (configUSE_SCHED_POLICY_EDF=1)" OFF)
 option(HTOS_ASYNC_CONSOLE "Use interrupt-driven ring-buffered UART console TX (BOARD_CONSOLE_ASYNC_TX=1)" OFF)
 option(HTOS_USE_COREDUMP "Compile mCoreDump ELF fault-dump module (MCD_OS_HTOS=1)" OFF)
 option(HTOS_USE_SHELL "Compile LetterShell interactive CLI over USART3 (HTOS_USE_SHELL=1)" OFF)
@@ -107,6 +109,12 @@ if(HTOS_USE_BLOCK_POOL)
 endif()
 if(HTOS_USE_STREAM_BUFFERS)
   target_compile_definitions(htos_config INTERFACE configUSE_STREAM_BUFFERS=1)
+endif()
+if(HTOS_USE_FAIR_SHARE)
+  target_compile_definitions(htos_config INTERFACE configUSE_SCHED_POLICY_FAIR_SHARE=1)
+endif()
+if(HTOS_USE_EDF)
+  target_compile_definitions(htos_config INTERFACE configUSE_SCHED_POLICY_EDF=1)
 endif()
 if(HTOS_ASYNC_CONSOLE)
   target_compile_definitions(htos_config INTERFACE BOARD_CONSOLE_ASYNC_TX=1)
@@ -172,7 +180,7 @@ add_library(htos_arch OBJECT ${HTOS_ARCH_SOURCES})
 set_target_properties(htos_arch PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(htos_arch
   PUBLIC  "${HTOS_ROOT}/arch/arm/cortex-m3"
-  PRIVATE "${HTOS_ROOT}/kernel/include" "${HTOS_ROOT}/kernel/private")
+  PRIVATE "${HTOS_ROOT}/kernel/include")
 target_link_libraries(htos_arch PUBLIC htos_cmsis htos_config htos_mcu_flags)
 target_compile_options(htos_arch PRIVATE -Wall -Wextra -Werror)
 
@@ -212,8 +220,7 @@ if(HTOS_USE_COREDUMP)
   target_include_directories(htos_mcoredump_upstream
     PUBLIC  "${HTOS_ROOT}/third_party/mcoredump/inc"
             "${HTOS_ROOT}/third_party/mcoredump/arch"
-            "${HTOS_ROOT}/third_party/mcoredump/src"
-    PRIVATE "${HTOS_ROOT}/components/coredump")
+            "${HTOS_ROOT}/third_party/mcoredump/src")
   target_link_libraries(htos_mcoredump_upstream PUBLIC htos_kernel htos_cmsis htos_config htos_mcu_flags)
   target_compile_options(htos_mcoredump_upstream PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
@@ -293,10 +300,6 @@ if(HTOS_USE_SHELL)
 endif()
 
 target_compile_options(htOS PRIVATE
-  -mcpu=cortex-m3
-  -mthumb
-  -ffunction-sections
-  -fdata-sections
   $<$<COMPILE_LANGUAGE:C>:-Wall>
   $<$<COMPILE_LANGUAGE:C>:-Wextra>
   $<$<COMPILE_LANGUAGE:C>:-Werror>)

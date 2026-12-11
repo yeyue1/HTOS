@@ -89,7 +89,7 @@ jobs:
             bsp/stm32f103c8t6/board.c bsp/stm32f103c8t6/board.h bsp/stm32f103c8t6/retarget.c bsp/stm32f103c8t6/stm32f1xx_hal_conf.h bsp/stm32f103c8t6/stm32f1xx_it.c \
             components/coredump/htosAdaptation.h components/coredump/htosAdaptation.c \
             components/shell/shell_port.h components/shell/shell_port.c components/shell/shell_cfg_user.h \
-            tests/stubs/core_cm3.h tests/stubs/stm32f1xx.h tests/stubs/stm32f1xx_hal.h \
+            tests/stubs/core_cm3.h tests/stubs/stm32f1xx.h tests/stubs/stm32f1xx_hal.h tests/stubs/host_cmsis.c \
             tests/test_*.c
 
       - name: Run clang-tidy safety checks across all kernel sources
@@ -105,9 +105,9 @@ jobs:
             -DconfigUSE_STREAM_BUFFERS=1 -DconfigUSE_TICKLESS_IDLE=1 \
             -Ikernel/include -Ikernel/private -Iarch/host -Itests/stubs
 
-      - name: Verify HAL-free kernel boundary
+      - name: Verify HAL-free kernel & components boundary
         run: |
-          ! grep -rnE 'stm32f1xx|core_cm3|0xE000' kernel/
+          ! grep -rnE 'stm32f1xx|core_cm3|0xE000' kernel/ components/
 
       - name: Compile full kernel under host Clang
         run: |
@@ -126,12 +126,12 @@ jobs:
         run: |
           clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
             -std=c11 -Wall -Wextra -Wpedantic -Werror \
-            -Itests/stubs -Ikernel/include -Ikernel/private -Iarch/arm/cortex-m3 \
+            -Itests/stubs -Ikernel/include -Iarch/arm/cortex-m3 \
             arch/arm/cortex-m3/htPortContext.c
           clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -fsyntax-only \
             -std=c11 -Wall -Wextra -Wpedantic -Werror \
             -DconfigUSE_TICKLESS_IDLE=1 \
-            -Itests/stubs -Ikernel/include -Ikernel/private -Iarch/arm/cortex-m3 \
+            -Itests/stubs -Ikernel/include -Iarch/arm/cortex-m3 \
             arch/arm/cortex-m3/htPortContext.c
 
       - name: Run cppcheck across all kernel sources
@@ -193,6 +193,8 @@ jobs:
             -DHTOS_USE_EVENT_GROUPS=ON \
             -DHTOS_USE_BLOCK_POOL=ON \
             -DHTOS_USE_STREAM_BUFFERS=ON \
+            -DHTOS_USE_FAIR_SHARE=ON \
+            -DHTOS_USE_EDF=ON \
             -DHTOS_ASYNC_CONSOLE=ON \
             -DHTOS_USE_COREDUMP=ON \
             -DHTOS_USE_SHELL=ON \

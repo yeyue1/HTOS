@@ -238,11 +238,40 @@ static void test_broadcast_wakeup_and_from_isr_preemption_flag(void)
 	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
 }
 
+static void test_event_group_delete_aborts_blocked_waiters_cleanly(void)
+{
+	prvResetEnv();
+	EventGroupHandle_t xGroup = htEventGroupCreate();
+	TEST_ASSERT_NOT_NULL(xGroup);
+
+	htTCB_t xCurrent;
+	htTCB_t xWaiter;
+	prvInitFakeTask(&xCurrent, 1U);
+	prvInitFakeTask(&xWaiter, 4U);
+	pxCurrentTCB = &xCurrent;
+
+	htListRemove(&(xWaiter.xStateListItem));
+	xWaiter.uxTaskState = HT_TASK_BLOCKED;
+	htListSetItemValue(&(xWaiter.xEventListItem), 0x03U | HT_EVENT_LIST_ITEM_VALUE_IN_USE);
+	htListInsertEnd(&(xGroup->xTasksWaitingForBits), &(xWaiter.xEventListItem));
+
+	s_yield_count = 0U;
+	htEventGroupDelete(xGroup);
+
+	TEST_ASSERT_EQUAL(1U, s_free_count);
+	TEST_ASSERT_EQUAL(HT_TASK_READY, xWaiter.uxTaskState);
+	TEST_ASSERT_EQUAL(1U, xWaiter.ucWaitAborted);
+	TEST_ASSERT_EQUAL(0U, htListGetItemValue(&(xWaiter.xEventListItem)) & HT_EVENT_LIST_ITEM_VALUE_IN_USE);
+	TEST_ASSERT_EQUAL(1U, s_yield_count);
+	TEST_ASSERT_EQUAL(0U, uxCriticalNesting);
+}
+
 int main(void)
 {
 	UnityBegin("test_eventgroup.c");
 	RUN_TEST(test_immediate_wait_any_all_and_clear_on_exit);
 	RUN_TEST(test_blocking_wait_woken_by_set_bits_and_timeout_cleanup);
 	RUN_TEST(test_broadcast_wakeup_and_from_isr_preemption_flag);
+	RUN_TEST(test_event_group_delete_aborts_blocked_waiters_cleanly);
 	return UnityEnd();
 }
